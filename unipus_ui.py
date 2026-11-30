@@ -1,6 +1,7 @@
 """U校园学习：登录 → 选择课程 → 开始；其他操作集中在设置中。"""
 from dataclasses import replace
 import math
+import html
 import os
 import time
 import tkinter as tk
@@ -364,7 +365,7 @@ class UnipusPage(tk.Frame):
             initialvalue=self.selected_course().get('url', ''), parent=self)
         if url is None:
             return
-        url = url.strip()
+        url = self._normalize_url(url)
         if not self._valid_url(url):
             messagebox.showerror('课程链接不正确', '请粘贴 ucontent.unipus.cn 的完整课程内容页链接。', parent=self)
             return
@@ -374,6 +375,16 @@ class UnipusPage(tk.Frame):
         self._render_courses()
         self.status.set(self._next_step())
         self._update_controls()
+
+    @staticmethod
+    def _normalize_url(url):
+        url = html.unescape(str(url)).strip().strip('\"\'<>').strip()
+        url = url.replace('\u200b', '').replace('\ufeff', '')
+        if url.startswith('//'):
+            url = 'https:' + url
+        elif url.lower().startswith('ucontent.unipus.cn/'):
+            url = 'https://' + url
+        return url
 
     @staticmethod
     def _valid_url(url):
@@ -737,6 +748,17 @@ class UnipusPage(tk.Frame):
                 text = f'{base} · 本节剩余 {seconds // 60} 分 {seconds % 60} 秒'
             except (ValueError, TypeError):
                 text = base
+        elif kind == 'timing':
+            state = event.get('state')
+            text = {'STATE_START': '平台计时连接已启动，正在学习。',
+                    'STATE_ERROR': '平台计时连接报错，请重新登录并核对学习记录。',
+                    'STATE_STOP': '平台计时已暂停。',
+                    'MISSING': '正在等待官网计时组件…'}.get(state, '正在等待平台计时连接…')
+            self._append(f'[{name}] {text}')
+        elif kind == 'timing_flushed':
+            text = ('官网计时会话已正常结束，请在学习记录核对入账时长。' if event.get('ok') else
+                    '未收到官网计时结束确认，本地停留不能视为平台已入账。')
+            self._append(f'[{name}] {text}')
         elif kind == 'answer_summary':
             notes = '；'.join(str(note) for note in event.get('notes', []))
             text = f'本页填写 {event.get("filled", 0)} 道题 · ' + ('已提交' if event.get('submitted') else '未提交')

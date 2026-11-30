@@ -28,6 +28,7 @@ from .logging_setup import configure_logging
 from .navigator import Navigator, build_plan, next_section_index, next_unit_index
 from .outline import Outline, extract_outline
 from .player import PlayerGuard
+from .timing import StudyTiming
 from .popups import PopupGuard, attach_native_dialog_handler
 
 
@@ -41,6 +42,7 @@ class NodeResult:
     answered: int = 0
     submitted: bool = False
     notes: list[str] = field(default_factory=list)
+    timing_flushed: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -63,6 +65,7 @@ class Runner:
         self.results: list[NodeResult] = []
         self.launched: Launched | None = None
         self._deadline: float | None = None
+        self.timing = None
 
     # ------------------------------------------------------------------ 主流程
     def run(self) -> dict[str, Any]:
@@ -87,6 +90,7 @@ class Runner:
                 raise RuntimeError("未能打开所选课程，请重新登录、刷新课程或粘贴课程链接后重试。")
 
             page = self._course_page
+            self.timing = StudyTiming(page, self.logger, self.bus)
             nav = Navigator(page, self.logger)
             attach_native_dialog_handler(page, self.logger)
 
@@ -117,6 +121,8 @@ class Runner:
             self.logger.error("运行失败：%s", exc, exc_info=self.cfg.debug)
             self.bus.set_state("error", error=str(exc))
         finally:
+            if self.timing is not None:
+                self.timing.flush()
             if self.launched is not None:
                 try:
                     self.launched.close()
@@ -126,6 +132,8 @@ class Runner:
 
     # ------------------------------------------------------------------ 节点循环
     def _run_nodes(self, page, nav: Navigator, popups: PopupGuard, player: PlayerGuard, plan, completed: set[str]) -> None:
+        if self.timing is None:
+            self.timing = StudyTiming(page, self.logger, self.bus)
         engine = AnswerEngine(page, self.cfg.answer, self.logger, self.bus)
         control = ControlChannel(self.state_dir, self.logger)
         control.clear()  # 上一轮遗留的指令作废
@@ -181,6 +189,8 @@ class Runner:
                 continue
 
             popups.sweep([page])
+            if self.timing.required and not self.timing.wait_started(stop_event=self.stop_event):
+                break
 
             if self.cfg.answer.mode != "off":
                 solved = engine.solve()
@@ -204,6 +214,7 @@ class Runner:
                 self.bus,
                 deadline=self._deadline,
                 stop_event=self.stop_event,
+                timing=self.timing,
             )
             result = dweller.run(
                 done_probe=lambda: nav.node_done(node),
@@ -211,6 +222,7 @@ class Runner:
             )
             cmd = self._pending_cmd
             self._pending_cmd = ""
+            timing_flushed = self.timing.flush()
             done = nav.node_done(node)
             self.results.append(
                 NodeResult(
@@ -222,9 +234,10 @@ class Runner:
                     answered=solved.filled if solved else 0,
                     submitted=solved.submitted if solved else False,
                     notes=solved.notes if solved else [],
+                    timing_flushed=timing_flushed if self.timing.required else None,
                 )
             )
-            if result.seconds >= 5:  # 被指令打断（0 秒）的节点不算跑过
+            if result.seconds >= 5 and (not self.timing.required or timing_flushed):
                 self._save_checkpoint(node.key)
             self.bus.emit(
                 "node_done",
@@ -235,12 +248,14 @@ class Runner:
                 reason=result.reason,
             )
             self.logger.info(
-                "完成 %s：%s，挂了 %d 秒，节点%s",
+                "处理 %s：%s，本地停留 %d 秒，节点%s",
                 node.path,
                 result.reason,
                 int(result.seconds),
                 "已判定完成" if done else "未判定完成",
             )
+            if self.timing.required and not timing_flushed:
+                raise RuntimeError('未收到平台计时会话结束确认，已停止，未将该节点写入断点；请在 U校园学习记录中核对。')
             current = nav.current_active_title()
             visited += 1
 
@@ -401,6 +416,10 @@ class Runner:
             self.logger.info("指定了起点，忽略断点记录")
             return set()
         data = read_json(self.checkpoint_path, {}) or {}
+        if (self.timing is not None and self.timing.required
+                and data.get('timing_protocol') != 'official-sdk-stop-v1'):
+            self.logger.info('旧断点未验证平台计时，本轮重新核对这些节点，旧记录仍保留。')
+            return set()
         if data.get("plan_hash") != self._current_plan_hash:
             if data.get("completed"):
                 self.logger.info("计划变了，旧断点记录不再复用")
@@ -416,6 +435,11 @@ class Runner:
 
     def _save_checkpoint(self, key: str) -> None:
         data = read_json(self.checkpoint_path, {}) or {}
+        if self.timing is not None and self.timing.required:
+            if data.get('timing_protocol') != 'official-sdk-stop-v1':
+                data['legacy_completed'] = data.get('completed') or []
+                data['completed'] = []
+            data['timing_protocol'] = 'official-sdk-stop-v1'
         keys = set(data.get("completed") or [])
         keys.add(key)
         data.update({"plan_hash": self._current_plan_hash, "completed": sorted(keys)})

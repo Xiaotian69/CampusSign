@@ -24,20 +24,6 @@ STABILITY_ARGS = [
     "--autoplay-policy=no-user-gesture-required",
 ]
 
-VISIBILITY_SCRIPT = r"""
-(() => {
-  try {
-    Object.defineProperty(document, "hidden", {get: () => false, configurable: true});
-    Object.defineProperty(document, "visibilityState", {get: () => "visible", configurable: true});
-    Object.defineProperty(document, "webkitHidden", {get: () => false, configurable: true});
-    document.addEventListener("visibilitychange", (e) => e.stopImmediatePropagation(), true);
-    const noop = () => 0;
-    window.requestAnimationFrame = window.requestAnimationFrame || noop;
-  } catch (e) {}
-})();
-"""
-
-
 @dataclass
 class Launched:
     playwright: Any
@@ -110,13 +96,13 @@ def launch(cfg: BrowserConfig, logger: logging.Logger | None = None) -> Launched
             f"或用 --channel chrome 指定本机 Chrome。最后一次错误：{last_error}"
         )
 
-    if cfg.keep_visible:
-        try:
-            context.add_init_script(VISIBILITY_SCRIPT)
-        except Exception:
-            pass
     context.set_default_timeout(15_000)
     page = context.pages[0] if context.pages else context.new_page()
+    if cfg.keep_visible and not cfg.headless:
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
     logger.info("浏览器已启动：profile=%s headless=%s", profile.resolve(), cfg.headless)
     return Launched(playwright, context, page)
 

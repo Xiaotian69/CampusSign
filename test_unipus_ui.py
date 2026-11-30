@@ -108,6 +108,22 @@ class UnipusUiTests(unittest.TestCase):
             self.page.paste_course_link()
         error.assert_called_once()
 
+    def test_course_link_without_scheme_is_normalized(self):
+        url = 'ucontent.unipus.cn/_explorationpc_default/pc.html?cid=123#/courseware/unit'
+        with patch('unipus_ui.simpledialog.askstring', return_value=url), \
+                patch('unipus_ui.messagebox.showerror') as error:
+            self.page.paste_course_link()
+        error.assert_not_called()
+        self.assertEqual(self.page.selected_course()['url'], 'https://' + url)
+
+    def test_course_link_handles_quotes_and_html_ampersands(self):
+        url = '"https://ucontent.unipus.cn/pc.html?cid=123&amp;source=cloud#/courseware/unit"'
+        with patch('unipus_ui.simpledialog.askstring', return_value=url), \
+                patch('unipus_ui.messagebox.showerror') as error:
+            self.page.paste_course_link()
+        error.assert_not_called()
+        self.assertIn('&source=cloud', self.page.selected_course()['url'])
+
     def test_login_success_does_not_start_automatically(self):
         event = {'event': 'finished', 'kind': 'login', 'account': '默认账号',
                  'status': 'ready', 'result': {'courses': [{'index': 0, 'title': '英语'}]}}

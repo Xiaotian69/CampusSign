@@ -231,6 +231,21 @@ class LocalBrowserTests(unittest.TestCase):
                 self.assertEqual(report.kind, 'blank')
                 self.assertEqual(page.locator('input').input_value(), word)
 
+    def test_native_visibility_events_reach_course_handlers(self):
+        page = self.answer_fixture()
+        count = page.evaluate("""() => {let count=0;document.addEventListener('visibilitychange',()=>count++);
+            document.dispatchEvent(new Event('visibilitychange'));return count;}""")
+        self.assertEqual(count, 1)
+
+    def test_official_timing_sdk_is_observed_and_cleanly_stopped(self):
+        from unipus_guard.timing import StudyTiming
+        page = self.answer_fixture()
+        page.evaluate("window.timeline={state:'STATE_START',stop(callback){this.state='STATE_STOP';callback();}}")
+        timing = StudyTiming(page, required=True)
+        self.assertTrue(timing.wait_started(timeout=1))
+        self.assertTrue(timing.flush())
+        self.assertEqual(page.evaluate('window.timeline.state'), 'STATE_STOP')
+
 
 if __name__ == '__main__':
     unittest.main()
