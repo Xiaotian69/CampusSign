@@ -46,3 +46,6 @@ Thumbs.db
 # IDE
 .idea/
 .vscode/
+
+# U校园挂课运行数据（含登录 Cookie，别上传）
+unipus-data/

@@ -237,7 +237,8 @@ class CourseRunner:
             raise ValueError('同时运行多门课程时请使用并行模式')
         if self.state != 'ready' or self.session is None:
             raise ValueError('请先点击“登录学习通”并在浏览器中完成登录')
-        self._secrets.append(cfg['api_key'])
+        if cfg['api_key'] and cfg['api_key'] not in self._secrets:
+            self._secrets.append(cfg['api_key'])
         command = {'cmd': 'run', 'config': {k: v for k, v in cfg.items()
                                             if k not in ('start_at', 'end_at', 'parallel')}}
         self._set_state('running')

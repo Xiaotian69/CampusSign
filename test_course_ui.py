@@ -71,6 +71,70 @@ class CourseUiTests(unittest.TestCase):
         start.assert_called_once()
         run.assert_not_called()
 
+    def test_auto_run_restarts_with_original_settings_after_five_seconds(self):
+        self.app = self.make_app()
+        page = self.app.pages['courses']
+        page.runner.state, page.runner.session = 'ready', object()
+        page.courses.insert('1.0', '示例课程')
+        page.poll()
+        auto_button = next((b for b in page.start_button.master.winfo_children()
+                            if str(b.cget('text')) == '自动续跑'), None)
+        self.assertIsNotNone(auto_button, '课程页面应提供独立的自动续跑按钮')
+        with patch('course_ui.monotonic', return_value=100) as clock, \
+                patch.object(page.runner, 'run_courses',
+                             side_effect=lambda _: page.runner._set_state('running')) as run:
+            auto_button.invoke()
+            run.assert_called_once()
+            self.assertTrue(page.start_button.instate(['disabled']))
+            clock.return_value = 200
+            page.poll()
+            run.assert_called_once()
+
+            page.courses.delete('1.0', 'end')
+            page.vars['parallel'].set('2')
+            page.runner._set_state('ready')
+            page.poll()
+            clock.return_value = 204.9
+            page.poll()
+            run.assert_called_once()
+            clock.return_value = 205
+            page.poll()
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args.args[0]['courses'], ['示例课程'])
+
+    def test_auto_run_waits_for_login_and_can_be_stopped_during_retry_delay(self):
+        self.app = self.make_app()
+        page = self.app.pages['courses']
+        page.runner.state, page.runner.session = 'ready', object()
+        page.courses.insert('1.0', '示例课程')
+        page.poll()
+        self.assertIn('自动续跑', collect_texts(page))
+        with patch('course_ui.monotonic', return_value=100) as clock, \
+                patch.object(page.runner, 'run_courses',
+                             side_effect=lambda _: page.runner._set_state('running')) as run:
+            page.auto_run_button.invoke()
+            page.runner.session = None
+            page.runner._set_state('idle')
+            clock.return_value = 300
+            page.poll()
+            run.assert_called_once()
+            self.assertTrue(page.login_button.instate(['!disabled']))
+
+            page.runner.session = object()
+            page.runner._set_state('ready')
+            page.poll()
+            clock.return_value = 305
+            page.poll()
+            self.assertEqual(run.call_count, 2)
+
+            page.runner._set_state('ready')
+            page.poll()
+            self.assertTrue(page.stop_button.instate(['!disabled']))
+            page.stop_button.invoke()
+            clock.return_value = 310
+            page.poll()
+            self.assertEqual(run.call_count, 2)
+
     def test_save_settings_excludes_key(self):
         self.app = self.make_app('generic')
         page = self.app.pages['courses']

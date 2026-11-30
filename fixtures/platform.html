@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>U校园 本地假站点（合成，用于自动化测试）</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, "Microsoft YaHei", sans-serif; background: #f5f5f5; }
+  #app { display: flex; height: 100vh; }
+  .pc-slider-menu { width: 300px; height: 100%; background: #fff; overflow: auto; border-right: 1px solid #e5e6eb; }
+  .pc-slider-menu-unit { display: flex; align-items: center; padding: 15px 16px 15px 24px; color: #00b99f; font-weight: 700; }
+  .unit-label-item { width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pc-slider-menu-section { padding: 8px 16px 8px 28px; color: #4e5969; font-size: 13px; }
+  .pc-slider-menu-node { display: flex; align-items: center; padding: 9px 16px 9px 40px; cursor: pointer; color: #1d2129; font-size: 14px; }
+  .pc-slider-menu-node:hover { background: #f2f3f5; }
+  .pc-menu-activity { background: #e8f8f5; color: #00b99f; font-weight: 600; }
+  .pc-menu-micro-lock { color: #c9cdd4; cursor: not-allowed; }
+  .pc-slider-menu-status-circle-container { width: 33px; }
+  .pc-slider-menu-status-circle-circle1 { width: 8px; height: 8px; border-radius: 50%; background: #00b99f; }
+  #root { flex: 1; padding: 28px 40px; overflow: auto; background: #fff; }
+  h2 { margin: 0 0 12px; font-size: 20px; }
+  .question-wrap { max-width: 780px; }
+  .abs-direction { color: #86909c; margin-bottom: 12px; }
+  .option-wrap { border: 1px solid #e5e6eb; border-radius: 6px; padding: 10px 12px; margin: 8px 0; cursor: pointer; }
+  .option-wrap > div { padding: 4px 0; }
+  .input-user-answer input, .question-wrap input[type=text] { width: 240px; padding: 6px 8px; margin: 4px 8px 4px 0; border: 1px solid #c9cdd4; border-radius: 4px; }
+  .ant-modal-root { position: fixed; inset: 0; display: none; background: rgba(0, 0, 0, .35); z-index: 1000; }
+  .ant-modal-root.show { display: block; }
+  .ant-modal-confirm { width: 420px; margin: 180px auto; background: #fff; border-radius: 8px; padding: 22px 24px; }
+  .ant-modal-confirm-title { font-size: 16px; font-weight: 600; margin-bottom: 10px; }
+  .ant-modal-confirm-content { color: #4e5969; font-size: 14px; margin-bottom: 18px; }
+  .ant-modal-confirm-btns { text-align: right; }
+  .ant-modal-confirm-btns button { margin-left: 10px; padding: 6px 18px; border-radius: 4px; border: 1px solid #c9cdd4; background: #fff; cursor: pointer; }
+  .ant-modal-confirm-btns .ant-btn-primary { background: #00b99f; border-color: #00b99f; color: #fff; }
+  #guide { position: fixed; inset: 0; display: none; z-index: 1200; }
+  #guide.show { display: block; }
+  .bfg-mask { position: absolute; inset: 0; background: rgba(0, 0, 0, .5); }
+  .know-box { position: absolute; left: 50%; top: 40%; transform: translate(-50%, -50%); background: #fff; padding: 24px 28px; border-radius: 8px; text-align: center; }
+  .iKnow { margin-top: 14px; padding: 6px 20px; background: #00b99f; color: #fff; border: 0; border-radius: 4px; cursor: pointer; }
+  .ant-message-success { position: fixed; top: 24px; left: 50%; transform: translateX(-50%); background: #00b42a; color: #fff; padding: 8px 18px; border-radius: 4px; display: none; }
+  .ant-message-success.show { display: block; }
+  .bar { display: flex; gap: 12px; align-items: center; margin-top: 24px; }
+  .btn { display: inline-block; padding: 6px 18px; border: 1px solid #00b99f; color: #00b99f; border-radius: 4px; cursor: pointer; }
+</style>
+</head>
+<body>
+<div class="ant-modal-root" id="modalRoot"></div>
+<div class="ant-message-success" id="toast">已提交</div>
+<div id="app">
+  <aside class="pc-slider-menu">
+    <div class="pc-slider-content" id="menu"></div>
+  </aside>
+  <main id="root"><p>加载中…</p></main>
+</div>
+<div id="guide"><div class="bfg-mask"></div><div class="know-box"><p>划词翻译功能已就绪</p><button class="iKnow">我知道了</button></div></div>
+<script>
+(function () {
+  const DATA = [
+    {
+      unit: "Unit 1 Fresh Start",
+      sections: [
+        { name: "1.1 Listening", nodes: [
+          { title: "Task A Listening", kind: "reading" },
+          { title: "Task B Reading", kind: "reading" }
+        ]},
+        { name: "1.2 Language Focus", nodes: [
+          { title: "Task C Choice", kind: "choice" }
+        ]}
+      ]
+    },
+    {
+      unit: "Unit 2 Loving Parents",
+      sections: [
+        { name: "2.1 Reading", nodes: [
+          { title: "Task D Blank", kind: "blank" },
+          { title: "Task E Locked", kind: "reading", locked: true }
+        ]}
+      ]
+    }
+  ];
+
+  window.__stats = { popupConfirmed: 0, iKnowClicked: 0, nodesOpened: [], submits: 0, choices: [] };
+  window.__current = null;
+  const menu = document.getElementById("menu");
+  const root = document.getElementById("root");
+
+  function silentAudio() {
+    const rate = 8000, seconds = 4, samples = rate * seconds;
+    const buffer = new ArrayBuffer(44 + samples * 2);
+    const view = new DataView(buffer);
+    const put = (offset, text) => { for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i)); };
+    put(0, "RIFF"); view.setUint32(4, 36 + samples * 2, true); put(8, "WAVE");
+    put(12, "fmt "); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+    view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true);
+    view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+    put(36, "data"); view.setUint32(40, samples * 2, true);
+    return URL.createObjectURL(new Blob([buffer], { type: "audio/wav" }));
+  }
+
+  function renderMenu() {
+    menu.innerHTML = "";
+    DATA.forEach((unit, ui) => {
+      const unitEl = document.createElement("div");
+      unitEl.className = "pc-slider-menu-unit";
+      unitEl.innerHTML = '<span class="unit-label-item">' + unit.unit + "</span>";
+      menu.appendChild(unitEl);
+
+      unit.sections.forEach((section, si) => {
+        const secEl = document.createElement("div");
+        secEl.className = "pc-slider-menu-section pc-menu-default";
+        secEl.setAttribute("data-role", "section");
+        secEl.textContent = section.name;
+        menu.appendChild(secEl);
+
+        section.nodes.forEach((node, ni) => {
+          const el = document.createElement("div");
+          el.className = "pc-slider-menu-node pc-menu-default" + (node.locked ? " pc-menu-micro-lock" : "");
+          el.setAttribute("data-role", "node");
+          el.dataset.key = ui + "/" + si + "/" + ni;
+          el.innerHTML =
+            '<div class="pc-slider-menu-status-circle-container">' +
+              '<div class="pc-slider-menu-status-circle-clearfix pc-slider-menu-status-circle-half">' +
+                '<div class="pc-slider-menu-status-circle-circle1" style="display:none"></div>' +
+              "</div>" +
+            "</div>" +
+            '<span class="pc-menu-node-name" title="' + node.title + '">' + node.title + "</span>";
+          el.addEventListener("click", () => openNode(ui, si, ni, el));
+          menu.appendChild(el);
+        });
+      });
+    });
+  }
+
+  function markActive(key) {
+    document.querySelectorAll(".pc-slider-menu-node").forEach((el) => {
+      el.classList.toggle("pc-menu-activity", el.dataset.key === key);
+      el.classList.toggle("pc-menu-default", el.dataset.key !== key);
+    });
+  }
+
+  function markDone(key) {
+    const el = document.querySelector('.pc-slider-menu-node[data-key="' + key + '"]');
+    if (!el) return;
+    const circle = el.querySelector(".pc-slider-menu-status-circle-clearfix");
+    const dot = el.querySelector(".pc-slider-menu-status-circle-circle1");
+    if (circle) {
+      circle.classList.remove("pc-slider-menu-status-circle-half");
+      circle.classList.add("pc-slider-menu-status-circle-all");
+    }
+    if (dot) dot.style.display = "block";
+  }
+
+  function openNode(ui, si, ni, el) {
+    const node = DATA[ui].sections[si].nodes[ni];
+    if (node.locked) return;
+    const key = ui + "/" + si + "/" + ni;
+    window.__current = { ui, si, ni, key, node };
+    markActive(key);
+    window.__stats.nodesOpened.push(node.title);
+    renderContent(node, key);
+    clearTimeout(window.__doneTimer);
+    window.__doneTimer = setTimeout(() => markDone(key), 2500);
+  }
+
+  function renderContent(node, key) {
+    if (node.kind === "choice") {
+      root.innerHTML =
+        '<div class="question-wrap">' +
+          '<div class="abs-direction">Choose the best answer for each question.</div>' +
+          '<div class="question-common-abs-choice">' +
+            '<div class="option-wrap"><div>A. alpha</div><div>B. beta</div><div>C. gamma</div><div>D. delta</div></div>' +
+            '<div class="option-wrap"><div>A. one</div><div>B. two</div><div>C. three</div><div>D. four</div></div>' +
+          "</div>" +
+          '<div class="bar"><a class="btn" onclick="window.__submit()">提交</a><a class="btn">下一题</a></div>' +
+        "</div>";
+      document.querySelectorAll(".option-wrap").forEach((group, gi) => {
+        Array.from(group.children).forEach((opt, oi) => {
+          opt.addEventListener("click", () => {
+            window.__stats.choices.push(gi + ":" + oi);
+            group.querySelectorAll("div").forEach((d) => (d.style.fontWeight = ""));
+            opt.style.fontWeight = "700";
+          });
+        });
+      });
+    } else if (node.kind === "blank") {
+      root.innerHTML =
+        '<div class="question-wrap">' +
+          '<div class="abs-direction">Fill in the blanks.</div>' +
+          '<div class="input-user-answer"><input type="text" /><input type="text" /></div>' +
+          '<textarea placeholder="short answer"></textarea>' +
+          '<div class="bar"><a class="btn" onclick="window.__submit()">提交</a></div>' +
+        "</div>";
+    } else {
+      const audio = silentAudio();
+      root.innerHTML =
+        "<h2>" + node.title + "</h2>" +
+        '<p data-node="' + key + '">这是 ' + node.title + " 的内容页，用于模拟阅读/听力任务。</p>" +
+        '<audio id="media" src="' + audio + '" controls></audio>' +
+        '<div class="bar"><a class="btn" onclick="window.__next()">下一节</a></div>';
+      const media = document.getElementById("media");
+      media.muted = true;
+      media.play().catch(() => {});
+    }
+  }
+
+  window.__next = function () {
+    const cur = window.__current;
+    if (!cur) return;
+    const section = DATA[cur.ui].sections[cur.si];
+    let nextKey = null;
+    if (cur.ni + 1 < section.nodes.length) nextKey = cur.ui + "/" + cur.si + "/" + (cur.ni + 1);
+    else if (cur.si + 1 < DATA[cur.ui].sections.length) nextKey = cur.ui + "/" + (cur.si + 1) + "/0";
+    else if (cur.ui + 1 < DATA.length) nextKey = cur.ui + 1 + "/0/0";
+    if (!nextKey) return;
+    const el = document.querySelector('.pc-slider-menu-node[data-key="' + nextKey + '"]');
+    if (el) el.click();
+  };
+
+  window.__submit = function () {
+    window.__stats.submits += 1;
+    const toast = document.getElementById("toast");
+    toast.classList.add("show");
+    setTimeout(() => toast.classList.remove("show"), 2000);
+  };
+
+  function showPopup() {
+    const host = document.getElementById("modalRoot");
+    host.innerHTML =
+      '<div class="ant-modal-wrap"><div class="ant-modal-confirm">' +
+        '<div class="ant-modal-confirm-title">提示</div>' +
+        '<div class="ant-modal-confirm-content">学习时长已记录，请点击确定继续。</div>' +
+        '<div class="ant-modal-confirm-btns">' +
+          '<button class="ant-btn">取消</button>' +
+          '<button class="ant-btn ant-btn-primary">确定</button>' +
+        "</div>" +
+      "</div></div>";
+    host.classList.add("show");
+    host.querySelector(".ant-btn-primary").addEventListener("click", () => {
+      window.__stats.popupConfirmed += 1;
+      host.classList.remove("show");
+      host.innerHTML = "";
+    });
+    host.querySelector(".ant-btn").addEventListener("click", () => {
+      host.classList.remove("show");
+      host.innerHTML = "";
+    });
+  }
+
+  renderMenu();
+  openNode(0, 0, 0, document.querySelector('.pc-slider-menu-node[data-key="0/0/0"]'));
+
+  setTimeout(() => {
+    const guide = document.getElementById("guide");
+    guide.classList.add("show");
+    guide.querySelector(".iKnow").addEventListener("click", () => {
+      window.__stats.iKnowClicked += 1;
+      guide.classList.remove("show");
+    });
+  }, 1500);
+
+  setInterval(showPopup, 5000);
+})();
+</script>
+</body>
+</html>

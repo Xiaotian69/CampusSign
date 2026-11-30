@@ -8,9 +8,10 @@ import importlib.util
 # Base sign-in can still build without course extras. With extras installed,
 # include lazy imports and Selenium Manager for the course worker.
 course_modules = ['third_party.course_engine']
-optional_modules = ['selenium', 'openai', 'colorama', 'fontTools']
+optional_modules = ['selenium', 'openai', 'colorama', 'fontTools', 'unipus_guard', 'playwright']
 hidden = []
-extra_data = [('third_party/course_engine/LICENSE', 'third_party/course_engine'),
+extra_data = [('fixtures', 'fixtures'),
+              ('third_party/course_engine/LICENSE', 'third_party/course_engine'),
               ('third_party/course_engine/README.md', 'third_party/course_engine'),
               ('third_party/course_engine/task/tool/font_dict.txt', 'third_party/course_engine/task/tool')]
 for module in course_modules + optional_modules:

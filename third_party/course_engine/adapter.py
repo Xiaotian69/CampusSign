@@ -9,6 +9,10 @@ class BrowserStartError(RuntimeError):
     """Browser or driver could not be started; message is safe to show."""
 
 
+class CourseLoginRequired(RuntimeError):
+    """The course homepage redirected to the official login page."""
+
+
 def _create(browser, driver_path):
     from selenium import webdriver
     if browser == "chrome":
@@ -113,6 +117,8 @@ def run_course(driver, config, course):
     from .task.do_work import do_work
     print("正在处理课程：" + course, flush=True)
     driver.get("https://i.chaoxing.com/")
+    if urlparse(driver.current_url).hostname == "passport2.chaoxing.com":
+        raise CourseLoginRequired
     nav.error_num = 0
     nav.delete_record()
     nav.choice_course(driver, course, config["speed"], "作业" if config["task_type"] == "作业" else "章节", config["account"].get("uname") or "qr")
@@ -146,7 +152,7 @@ def run_courses(driver, config, keep_going=False):
             run_course(driver, config, course)
             results.append((course, "已遍历"))
         except Exception as exc:
-            if not keep_going or not browser_alive(driver):
+            if isinstance(exc, CourseLoginRequired) or not keep_going or not browser_alive(driver):
                 raise
             reason = str(exc) if isinstance(exc, (RuntimeError, TimeoutError)) and str(exc) else type(exc).__name__
             print("课程处理失败：" + course + "（" + reason + "）", flush=True)

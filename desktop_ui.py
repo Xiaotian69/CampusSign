@@ -18,6 +18,7 @@ import sys
 import app_config
 import disclaimer
 from course_ui import CoursePage
+from unipus_ui import UnipusPage
 from desktop_core import read_json, write_json, validate_location, run_batch, list_courses
 from place_search import search_places, parse_coordinate_text, COORD_SYSTEMS
 from window_utils import place_in_work_area
@@ -199,7 +200,7 @@ class App(tk.Tk):
         nav = tk.Frame(self.sidebar, bg=SIDEBAR)
         nav.pack(fill='x', pady=18)
         self.nav_buttons = {}
-        for key, text in [('home', '首页'), ('sign', '签到'), ('courses', '课程学习'), ('places', '地点'),
+        for key, text in [('home', '首页'), ('sign', '签到'), ('courses', '课程学习'), ('unipus', 'U校园挂课'), ('places', '地点'),
                           ('resources', '学习资料'), ('help', '帮助'),
                           ('changelog', '更新日志'), ('about', '关于')]:
             btn = ttk.Button(nav, text=text, style='Nav.TButton', command=lambda k=key: self.show_page(k))
@@ -227,6 +228,7 @@ class App(tk.Tk):
         self.pages['home'] = self._build_home(container)
         self.pages['sign'] = self._build_sign(container)
         self.pages['courses'] = CoursePage(container, self)
+        self.pages['unipus'] = UnipusPage(container, self)
         self.pages['places'] = self._build_places(container)
         self.pages['resources'] = self._build_resources(container)
         self.pages['help'] = self._build_help(container)
@@ -1109,7 +1111,19 @@ if __name__ == '__main__':
     if '--course-worker' in sys.argv:
         from course_worker import main as run_course_worker
         sys.exit(run_course_worker())
+    # --page unipus：直接打开「U校园挂课」页（桌面快捷方式用）
+    start_page = 'home'
+    if '--page' in sys.argv:
+        idx = sys.argv.index('--page')
+        if idx + 1 < len(sys.argv):
+            start_page = sys.argv[idx + 1]
     try:
-        App().mainloop()
+        app = App()
+        if start_page and start_page != 'home':
+            try:
+                app.show_page(start_page)
+            except Exception:
+                pass
+        app.mainloop()
     except Exception as exc:
         messagebox.showerror('启动失败', '请检查本机 JSON 配置文件和运行环境。错误类型：' + type(exc).__name__)
