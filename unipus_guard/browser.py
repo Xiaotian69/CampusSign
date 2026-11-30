@@ -12,6 +12,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .config import BrowserConfig
 
@@ -133,6 +134,7 @@ def wait_for_login(
     markers: tuple[str, ...] = ("ucontent.unipus.cn",),
     timeout: float = 600.0,
     logger: logging.Logger | None = None,
+    stop_event=None,
 ) -> bool:
     """等到页面进到目标域名（说明已经登录/已进入课程）。
 
@@ -142,11 +144,17 @@ def wait_for_login(
     deadline = time.time() + timeout
     announced = False
     while time.time() < deadline:
+        if stop_event is not None and stop_event.is_set():
+            return False
         try:
+            if page.is_closed():
+                return False
             url = page.url or ""
         except Exception:
-            url = ""
-        if any(marker in url for marker in markers) and "login" not in url.lower():
+            return False
+        parsed = urlsplit(url)
+        host = (parsed.hostname or '').lower()
+        if any(host == marker or host.endswith('.' + marker) for marker in markers) and "login" not in parsed.path.lower():
             return True
         if not announced:
             logger.info("等待登录/进入课程……（在打开的浏览器里手动登录即可，最多等 %d 秒）", int(timeout))

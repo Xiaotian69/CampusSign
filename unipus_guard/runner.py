@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import time
+from urllib.parse import urlsplit
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -82,10 +83,12 @@ class Runner:
 
             popups = PopupGuard(self.cfg.button_texts, self.logger, self.bus)
             player = PlayerGuard(self.logger, self.bus)
-            nav = Navigator(page, self.logger)
-
             if not self._enter_course(page):
-                raise RuntimeError("没能进入课程页（登录/选书失败）")
+                raise RuntimeError("未能打开所选课程，请重新登录、刷新课程或粘贴课程链接后重试。")
+
+            page = self._course_page
+            nav = Navigator(page, self.logger)
+            attach_native_dialog_handler(page, self.logger)
 
             self.bus.set_state("loading_course", url=page.url)
             outline = self._wait_outline(nav)
@@ -188,6 +191,7 @@ class Runner:
                     solved.source or "-",
                     "；" + "；".join(solved.notes) if solved.notes else "",
                 )
+                self.bus.emit('answer_summary', **solved.as_dict())
             else:
                 solved = None
 
@@ -285,38 +289,64 @@ class Runner:
     # ------------------------------------------------------------------ 进课程
     def _enter_course(self, page) -> bool:
         target = self.cfg.target
+        self._course_page = page
         clicked_url = ""
         if target.book and target.course_page:
             self.bus.set_state("waiting_login", url=target.course_page)
-            if not goto(page, target.course_page):
-                self.logger.warning("打开「我的课程」失败，直接用 --url")
-            elif not wait_for_login(page, ("ucloud.unipus.cn", "uai.unipus.cn"), timeout=600, logger=self.logger):
+            if not goto(page, target.course_page, timeout=20000):
+                self.logger.error("打开「我的课程」失败，请检查网络后刷新课程")
+                return False
+            elif not wait_for_login(page, (urlsplit(target.course_page).hostname or "ucloud.unipus.cn",),
+                                    timeout=target.login_timeout, logger=self.logger, stop_event=self.stop_event):
                 return False
             book = CourseBook(page, self.logger)
-            courses = book.discover()
+            courses = book.wait_courses(stop_event=self.stop_event)
             if courses:
                 self.logger.info("我的课程：%s", "；".join(f"{c.index + 1}.{c.title[:24]}" for c in courses[:8]))
                 book.dump(self.state_dir)
                 picked = book.pick(target.book)
                 if picked is None:
-                    self.logger.warning("没有匹配的书：%s", target.book)
-                elif book.click(picked):
-                    page.wait_for_timeout(4000)
-                    entered = book.enter_course()
-                    self.logger.info("点开《%s》%s", picked.title[:30], f"，点了「{entered}」" if entered else "")
-                    page.wait_for_timeout(4000)
-                    if "ucontent.unipus.cn" in (page.url or ""):
-                        clicked_url = page.url
+                    self.logger.error("没有匹配的课程：%s，请刷新课程或粘贴课程链接", target.book)
+                    return False
+                existing_pages = {id(p) for p in page.context.pages if p is not page}
+                if book.click(picked):
+                    # 有的课程在新标签页打开，有的先进入详情页再点“开始学习”。
+                    deadline = time.monotonic() + 25
+                    entered_pages = set()
+                    course_host = urlsplit(target.url).hostname
+                    while time.monotonic() < deadline:
+                        if self.stop_event is not None and self.stop_event.is_set():
+                            return False
+                        pages = [p for p in page.context.pages if not p.is_closed() and id(p) not in existing_pages]
+                        for candidate in reversed(pages):
+                            host = urlsplit(candidate.url).hostname
+                            if host == 'ucontent.unipus.cn' or (
+                                    host == course_host and '/courseware/' in candidate.url):
+                                page = self._course_page = candidate
+                                clicked_url = candidate.url
+                                break
+                            if id(candidate) not in entered_pages:
+                                entered = CourseBook(candidate, self.logger).enter_course()
+                                if entered:
+                                    entered_pages.add(id(candidate))
+                        if clicked_url:
+                            break
+                        page.wait_for_timeout(500)
             else:
-                self.logger.warning("「我的课程」页没读到课程卡片，改走 --url")
+                self.logger.error("「我的课程」页没读到课程，请刷新课程或粘贴课程链接")
                 book.dump(self.state_dir)
+                return False
 
-        # 选书成功就用点进去的那个地址；否则回退到 --url
+            if not clicked_url:
+                self.logger.error("所选课程未能打开，请刷新课程或粘贴课程链接")
+                return False
+
+        # 选课后只使用这门课程；未指定书名时直接使用显式 URL。
         if clicked_url:
             self.bus.set_state("loading_course", url=clicked_url)
         else:
             self.bus.set_state("loading_course", url=target.url)
-            if not goto(page, target.url):
+            if not goto(page, target.url, timeout=20000):
                 self.logger.error("打开课页失败：%s", target.url)
                 return False
 
@@ -344,6 +374,8 @@ class Runner:
     # ------------------------------------------------------------------ 目录
     def _wait_outline(self, nav: Navigator, attempts: int = 10) -> Outline:
         for attempt in range(attempts):
+            if self.stop_event is not None and self.stop_event.is_set():
+                return Outline()
             outline = extract_outline(nav.page)
             if outline:
                 self.logger.info(

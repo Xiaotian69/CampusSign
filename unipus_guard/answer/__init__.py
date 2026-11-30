@@ -74,7 +74,7 @@ class AnswerEngine:
         if self.cfg.mode == "off":
             result.notes.append("答题模块关闭（answer.mode=off）")
             return result
-        if not self._ensure_open_id():
+        if self.cfg.mode in ('api', 'api_then_llm') and not self._ensure_open_id():
             result.notes.append("拿不到 openId，答案接口用不了")
 
         # 进节点后常见两种挡路：单元信息弹窗（"我知道了"）和站内引导层
@@ -92,6 +92,8 @@ class AnswerEngine:
             answers, source = self._answers_for(layout)
             if not answers:
                 result.notes.append(f"第 {round_index + 1} 题没有拿到答案")
+                if self.llm.last_error:
+                    result.notes.append(f'DeepSeek 请求失败：{self.llm.last_error}')
                 break
             if layout.answer_slots and len(answers) != layout.answer_slots:
                 result.notes.append(
@@ -105,6 +107,9 @@ class AnswerEngine:
             result.source = source
             result.rounds += 1
             result.notes.extend(report.notes)
+            if not report.ok or report.filled != layout.answer_slots:
+                result.notes.append(f'本页未填完整（{report.filled}/{layout.answer_slots}），未提交')
+                break
             if not self.cfg.submit:
                 break
             submitted, info = self.filler.submit(allow=True)
@@ -142,7 +147,9 @@ class AnswerEngine:
             payload = self._fetch_api()
             values = [item.primary for item in payload.items if item.primary]
             if values:
-                return values[:count] if count else values, "api"
+                if len(values) == count or self.cfg.mode == 'api':
+                    return values, "api"
+                self.logger.info('平台答案数量与题目不符，改用 DeepSeek 兜底')
             if payload.error:
                 self.logger.info("答案接口没结果：%s", payload.error)
         if self.cfg.mode in ("llm", "api_then_llm") and self.llm.available:

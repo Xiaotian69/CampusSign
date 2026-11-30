@@ -23,7 +23,6 @@ from ..popups import dismiss_blockers
 DETECT_JS = r"""
 () => {
   const root = document.querySelector(".question-wrap") || document.body;
-  const text = (root.innerText || "").replace(/\s+/g, " ").trim();
   const visible = (el) => {
     const r = el.getBoundingClientRect();
     const st = getComputedStyle(el);
@@ -41,12 +40,23 @@ DETECT_JS = r"""
       groups.push({count: opts.length, sample: (opts[0].innerText || "").slice(0, 40)});
     }
   });
-  const inputs = Array.from(root.querySelectorAll("input[type='text'], input[type='number'], input.ant-input"))
-    .filter(visible);
-  const textareas = Array.from(root.querySelectorAll("textarea")).filter(visible);
+  const inputs = Array.from(root.querySelectorAll("input:not([type]), input[type='text'], input[type='number'], input.ant-input"))
+    .filter(el => visible(el) && !el.disabled && !el.readOnly);
+  const textareas = Array.from(root.querySelectorAll("textarea"))
+    .filter(el => visible(el) && !el.disabled && !el.readOnly);
+  // 用有编号的空位保留完整上下文，不能只把前 600 字发给模型。
+  const clone = root.cloneNode(true);
+  clone.querySelectorAll(".option-wrap span, .option-wrap > div").forEach(el => el.append(' '));
+  let slot = 0;
+  const originalFields = Array.from(root.querySelectorAll('input, textarea'));
+  clone.querySelectorAll('input, textarea').forEach((el, i) => {
+    const original = originalFields[i];
+    el.replaceWith(inputs.includes(original) || textareas.includes(original) ? ` [空${++slot}] ` : ' ');
+  });
+  const text = (clone.textContent || "").replace(/\s+/g, " ").trim();
   const radios = Array.from(root.querySelectorAll("input[type='radio']")).filter(visible);
   return {
-    text: text.slice(0, 600),
+    text: text.slice(0, 20000),
     hasMedia: !!root.querySelector("video, audio"),
     groups: groups.length,
     groupSizes: groups.map((g) => g.count),
@@ -163,12 +173,12 @@ class QuestionFiller:
             text=str(raw.get("text") or ""),
             score=str(raw.get("score") or ""),
         )
-        if layout.groups:
-            layout.kind = "choice"
-        elif layout.inputs:
+        if layout.inputs:
             layout.kind = "blank"
         elif layout.textareas:
             layout.kind = "text"
+        elif layout.groups:
+            layout.kind = "choice"
         elif layout.has_media:
             layout.kind = "media"
         else:
@@ -191,7 +201,7 @@ class QuestionFiller:
         else:
             report.notes.append(f"没识别出可作答的题型（kind={layout.kind}）")
 
-        report.ok = report.filled > 0 and (report.expected == 0 or report.filled >= min(report.expected, len(values)))
+        report.ok = report.expected > 0 and report.filled == report.expected == len(values)
         if report.filled and report.filled < report.expected:
             report.notes.append(f"题目 {report.expected} 个，只填了 {report.filled} 个")
         self.logger.info(
@@ -215,30 +225,17 @@ class QuestionFiller:
 
     @staticmethod
     def choose_strategy(values: list[str], layout: Layout) -> str:
-        """答案长什么样，决定往哪儿填。
+        """按实际控件选择策略，避免把填空词库当成选择题。
 
-        平台有两种完全不同的题：
-        - 选择题：答案是单个字母（A/B/C/D），页面上是若干 `option-wrap` 选项组；
-        - 选词填空 / 填空：答案是**单词或短语**（`mysterious` / `frustrated`），
-          页面上是 `input`（选词填空还带一个可拖拽的词库，但输入框一样能填）。
-        早先版本一律按"选择题"处理，于是把 `mysterious` 当字母去点选项，必然全失败。
+        有可编辑输入框时优先填写文字；没有输入框时才匹配选项。
         """
-        letters = [v.strip() for v in values if v.strip()]
-        looks_like_letters = bool(letters) and all(
-            len(v) <= 2 and v.strip().rstrip(".").upper() in list("ABCDEFGH") for v in letters
-        )
-        if layout.inputs and not looks_like_letters:
-            return "blank"
-        if layout.textareas and not looks_like_letters and not layout.inputs:
-            return "text"
-        if looks_like_letters and layout.groups:
-            return "choice"
-        if layout.groups:
-            return "choice"
+        # 冠词 a 也是填空答案；实际输入框优先于答案的字母形状。
         if layout.inputs:
             return "blank"
         if layout.textareas:
             return "text"
+        if layout.groups:
+            return "choice"
         return "none"
 
     def _fill_choice(self, values: list[str], layout: Layout) -> int:
@@ -323,9 +320,12 @@ class QuestionFiller:
         return None
 
     def _fill_inputs(self, values: list[str], which: str) -> int:
-        selector = "textarea" if which == "textarea" else "input[type='text'], input.ant-input"
+        selector = "textarea" if which == "textarea" else "input:not([type]), input[type='text'], input[type='number'], input.ant-input"
         frame = self._question_frame()
-        locator = frame.locator(f".question-wrap {selector}")
+        root = frame.locator(".question-wrap, [class*='question-container']").first
+        if root.count() == 0:
+            root = frame.locator('body')
+        locator = root.locator(selector)
         try:
             total = locator.count()
         except Exception:
@@ -338,7 +338,7 @@ class QuestionFiller:
                 break
             element = locator.nth(i)
             try:
-                if not element.is_visible():
+                if not element.is_visible() or element.is_disabled() or element.get_attribute('readonly') is not None:
                     continue
             except Exception:
                 continue
@@ -346,8 +346,12 @@ class QuestionFiller:
             index += 1
             try:
                 element.fill(value, timeout=3000)
+                element.dispatch_event("change")
                 element.dispatch_event("blur")
-                filled += 1
+                if value.strip() and element.input_value(timeout=2000).strip() == value.strip():
+                    filled += 1
+                else:
+                    self.logger.info("第 %d 个空的答案未保存到页面，未计入已填写", index)
             except Exception as exc:
                 self.logger.debug("填第 %d 个空失败：%s", i, exc)
         return filled
@@ -363,12 +367,12 @@ class QuestionFiller:
         if not allow:
             self.logger.info("已按配置「只填不交」，跳过提交")
             return False, "skipped"
+        before = self._submission_status(mark=True)['successes']
         if not self._click_text(("提交", "提 交", "提交答案")):
             return False, "找不到提交按钮"
-        confirmed = self._confirm()
-        score = self._wait_success()
-        self.logger.info("提交完成%s", f"，得分 {score}" if score else "")
-        return True, score or ("已提交" if confirmed else "已提交（无确认框）")
+        ok, info = self._wait_success(baseline=before)
+        self.logger.info("%s：%s", "提交完成" if ok else "未能提交", info)
+        return ok, info
 
     def next_question(self) -> bool:
         return self._click_text(("下一题", "下一 题", "下一题 >", "Next"))
@@ -377,10 +381,16 @@ class QuestionFiller:
         js = r"""
         () => {
           const norm = (s) => (s || "").replace(/[\s\u00a0\u3000]+/g, "");
-          const scope = document.querySelector(".ant-modal-confirm-btns") || document.querySelector(".ant-modal-footer");
+          const dialogs = Array.from(document.querySelectorAll('.ant-modal, [role=dialog], .modal'));
+          const scope = dialogs.find(box => {
+            const r = box.getBoundingClientRect();
+            const text = norm(box.innerText || '');
+            return r.width > 4 && r.height > 4 && /提交|交卷/.test(text)
+              && !/删除|退出|放弃|没有作答|未作答|未完成/.test(text);
+          });
           if (!scope) return false;
           const btns = Array.from(scope.querySelectorAll("button, .ant-btn"));
-          const hit = btns.find((b) => ["确定", "确 定", "确认"].includes(norm(b.innerText)));
+          const hit = btns.find((b) => ["确定", "确认", "提交", "确认提交", "提交答案"].includes(norm(b.innerText)));
           if (!hit) return false;
           hit.click();
           return true;
@@ -391,25 +401,49 @@ class QuestionFiller:
         except Exception:
             return False
 
-    def _wait_success(self, timeout: float = 12.0) -> str:
+    def _submission_status(self, mark=False):
+        """跨 frame 读取本次提交提示；标记旧结果以免把上次成绩认成本次成功。"""
+        script = r"""
+        (mark) => {
+          const visible = el => !!el && el.getBoundingClientRect().width > 4
+            && el.getBoundingClientRect().height > 4 && getComputedStyle(el).visibility !== 'hidden';
+          const norm = s => (s || '').replace(/\s+/g, '');
+          const dialogs = Array.from(document.querySelectorAll('.ant-modal, [role=dialog], .modal')).filter(visible);
+          const incomplete = dialogs.map(el => el.innerText || '').find(text =>
+            /(?:还有|尚有|仍有)\d+(?:道)?题.*(?:没有作答|未作答|未完成|未答)/.test(norm(text)));
+          const successes = Array.from(document.querySelectorAll('.ant-message-success, .grade'))
+            .filter(el => visible(el) && (el.matches('.ant-message-success') || (el.innerText || '').trim())).map(el => {
+              if (mark) el.setAttribute('data-ug-submission-mark', `${Date.now()}-${Math.random()}`);
+              return {id: el.getAttribute('data-ug-submission-mark') || '', text: (el.innerText || '').trim()};
+            });
+          return {incomplete: incomplete || '', successes};
+        }
+        """
+        result = {'incomplete': '', 'successes': []}
+        for frame in _frames(self.page):
+            try:
+                state = frame.evaluate(script, mark) or {}
+                result['incomplete'] = result['incomplete'] or state.get('incomplete', '')
+                result['successes'].extend(state.get('successes', []))
+            except Exception:
+                continue
+        return result
+
+    def _wait_success(self, timeout: float = 12.0, baseline=None) -> tuple[bool, str]:
         import time
 
         deadline = time.time() + timeout
         while time.time() < deadline:
-            try:
-                hit = self._eval(
-                    """() => {
-                        const ok = document.querySelector(".ant-message-success");
-                        const grade = document.querySelector(".grade");
-                        return {ok: !!ok, grade: grade ? grade.innerText.trim() : ""};
-                    }"""
-                ) or {}
-            except Exception:
-                hit = {}
-            if hit.get("ok") or hit.get("grade"):
-                return str(hit.get("grade") or "")
-            time.sleep(0.5)
-        return ""
+            hit = self._submission_status()
+            if hit.get('incomplete'):
+                dismiss_blockers(self.page, self.logger)
+                return False, '未提交：仍有未作答题目，请检查本页填写情况。'
+            fresh = [s for s in hit.get('successes', []) if s not in (baseline or [])]
+            if fresh:
+                return True, str(fresh[0].get('text') or '已提交')
+            self._confirm()
+            self.page.wait_for_timeout(250)
+        return False, '未确认提交成功，请在课程页面核对。'
 
     def _click_text(self, texts: Iterable[str]) -> bool:
         js = r"""

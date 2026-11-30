@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -34,8 +35,15 @@ DISCOVER_JS = r"""
     document.querySelectorAll(sel).forEach((el) => {
       if (seen.has(el)) return;
       seen.add(el);
-      const text = (el.innerText || "").replace(/\s+/g, " ").trim();
-      if (!text || text.length < 4) return;
+      // 卡片还包含学习进度、教师等动态信息，只把稳定课程名称用于下次选课。
+      const nameEl = el.querySelector(
+        ".course-name, .course_name, .course-title, [class*='courseName'], " +
+        "[class*='courseTitle'], [class*='course-name'], [class*='course-title'], h3, h4"
+      );
+      const raw = nameEl ? (nameEl.getAttribute("title") || nameEl.innerText) :
+        (el.getAttribute("title") || (el.innerText || "").split(/\r?\n/).find(s => s.trim()) || "");
+      const text = raw.replace(/\s+/g, " ").trim();
+      if (!text) return;
       const r = el.getBoundingClientRect();
       if (r.width < 40 || r.height < 30) return;
       el.setAttribute(mark, String(out.length));
@@ -110,10 +118,23 @@ class CourseBook:
             index = int(spec) - 1
             return courses[index] if 0 <= index < len(courses) else None
         needle = spec.lower()
-        for course in courses:
-            if needle in course.title.lower():
-                return course
-        return None
+        exact = [c for c in courses if c.title.lower() == needle]
+        matches = exact or [c for c in courses if needle in c.title.lower()]
+        return matches[0] if len(matches) == 1 else None
+
+    def wait_courses(self, timeout: float = 20, stop_event=None) -> list[Course]:
+        """等待 SPA 课程卡片出现，避免刚到我的课程就误判为空。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if stop_event is not None and stop_event.is_set():
+                return []
+            courses = self.discover()
+            if courses:
+                return courses
+            if self.page.is_closed():
+                return []
+            self.page.wait_for_timeout(500)
+        return []
 
     def click(self, course: Course) -> bool:
         for frame in _frames(self.page):

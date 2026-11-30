@@ -52,6 +52,26 @@ FONT = 'Microsoft YaHei UI'
 # ===== 更新日志（与 CHANGELOG.md 保持一致） =====
 CHANGELOG = [
     {
+        'version': 'v1.2.1',
+        'date': '2026-11-30',
+        'sections': [
+            ('新增', [
+                'U校园学习：登录 → 选择课程 → 设置时长并开始，账号和课程选择分别保存',
+                '高级设置可直接填写 DeepSeek API Key、接口地址和模型；Key 只在本次打开期间使用',
+                '课程学习支持自动续跑，登录失效时提示重新登录',
+            ]),
+            ('优化', [
+                '多账号批量开始、排队、停止统一放进账号管理，日志默认收起，小窗口也能看见操作按钮',
+                '选课失败明确提示，支持粘贴课程链接，避免误开内置课程',
+            ]),
+            ('修复', [
+                '未答完提示反复卡住；选词填空词库误判、答案被截断、部分填写仍尝试提交',
+                '填写后回读校验，本次未出现新成功结果时不再误报提交成功',
+                '停止排队、关闭任务和后台线程状态问题，运行错误不再显示已完成',
+            ]),
+        ],
+    },
+    {
         'version': 'v1.2.0',
         'date': '2026-10',
         'sections': [
@@ -200,7 +220,7 @@ class App(tk.Tk):
         nav = tk.Frame(self.sidebar, bg=SIDEBAR)
         nav.pack(fill='x', pady=18)
         self.nav_buttons = {}
-        for key, text in [('home', '首页'), ('sign', '签到'), ('courses', '课程学习'), ('unipus', 'U校园挂课'), ('places', '地点'),
+        for key, text in [('home', '首页'), ('sign', '签到'), ('courses', '课程学习'), ('unipus', 'U校园学习'), ('places', '地点'),
                           ('resources', '学习资料'), ('help', '帮助'),
                           ('changelog', '更新日志'), ('about', '关于')]:
             btn = ttk.Button(nav, text=text, style='Nav.TButton', command=lambda k=key: self.show_page(k))
@@ -1090,6 +1110,11 @@ class App(tk.Tk):
             messagebox.showinfo('执行详情', '\n\n'.join(f'{k}：{v}' for k, v in zip(['账号', '课程', '活动', '地点', '结果'], values)))
 
     def close(self):
+        unipus = self.pages.get('unipus')
+        if unipus and not unipus.shutdown():
+            self.status.set('正在停止 U校园任务，停止后将关闭窗口')
+            self.after(200, self.close)
+            return
         courses = self.pages.get('courses')
         if courses and courses.runner.running:
             courses.stop()
@@ -1108,6 +1133,9 @@ class App(tk.Tk):
 
 
 if __name__ == '__main__':
+    if '--unipus-worker' in sys.argv:
+        from unipus_runner import run_worker
+        sys.exit(run_worker())
     if '--course-worker' in sys.argv:
         from course_worker import main as run_course_worker
         sys.exit(run_course_worker())

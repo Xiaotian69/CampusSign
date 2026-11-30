@@ -42,6 +42,7 @@ class LLMAnswerProvider:
     timeout: float = 60.0
     logger: logging.Logger = field(default_factory=lambda: logging.getLogger("unipus_guard.llm"))
     _states: list[KeyState] = field(default_factory=list, init=False)
+    last_error: str = field(default='', init=False)
 
     def __post_init__(self) -> None:
         keys = list(self.api_keys)
@@ -59,7 +60,9 @@ class LLMAnswerProvider:
 
     # ------------------------------------------------------------------ 对外
     def answer(self, question: str, kind: str, count: int) -> list[str]:
+        self.last_error = ''
         if not self._states:
+            self.last_error = '请在高级设置中填写 DeepSeek API Key。'
             self.logger.warning("没有配置大模型 Key，跳过兜底")
             return []
         prompt = self._build_prompt(question, kind, count)
@@ -75,10 +78,16 @@ class LLMAnswerProvider:
                     return answers
                 raise ValueError("模型返回的答案数量/格式不对")
             except Exception as exc:
+                from ..logging_setup import redact
+                message = str(exc)
+                for key in (s.key for s in self._states):
+                    if key:
+                        message = message.replace(key, '[API Key 已隐藏]')
+                self.last_error = redact(message)
                 state.failures += 1
                 if state.failures >= 3:
                     state.blocked_until = time.time() + 600
-                self.logger.warning("模型请求失败（第 %d 次）：%s", state.failures, exc)
+                self.logger.warning("模型请求失败（第 %d 次）：%s", state.failures, self.last_error)
         self.logger.warning("所有模型 Key 都失败，本题放弃兜底")
         return []
 
@@ -138,6 +147,6 @@ class LLMAnswerProvider:
         if not isinstance(answers, list):
             return []
         cleaned = [str(a).strip() for a in answers if str(a).strip()]
-        if count and len(cleaned) < count:
+        if count and len(cleaned) != count:
             return []
-        return cleaned[:count] if count else cleaned
+        return cleaned

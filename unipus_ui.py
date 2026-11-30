@@ -1,697 +1,775 @@
-"""U校园挂课页面（CxSign 侧边栏「U校园挂课」）。
-
-交互原则（按"少想一步"来做）：
-1. **一个账号一张卡片**，卡片上直接有 [登录] [开始] [停止]，不用"先选中再操作"；
-2. **未登录的账号一眼能看出来**（灰点 + 未登录），点开始会提示先登录，
-   而不是开个浏览器干等 10 分钟登录页；
-3. **常用参数只留三个**（每节几分钟 / 总共几分钟 / 答不答题），
-   单元、课页 URL、并发、倍速、换单元间隔都收进「高级」里；
-4. **每个账号独立开始/停止**，也能一键全部开始；未登录的账号会被跳过并说明原因；
-5. 每张卡片实时显示「Unit 1 · 3/16 · 本节剩 120s」这种进度，日志带 [账号名]。
-
-界面层只做展示与调度，挂机逻辑在 ``unipus_guard`` 里。
-"""
-
-from __future__ import annotations
-
-import json
-import queue
-import threading
+"""U校园学习：登录 → 选择课程 → 开始；其他操作集中在设置中。"""
+from dataclasses import replace
+import math
+import os
 import time
 import tkinter as tk
-from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
+from urllib.parse import urlsplit
 
-# 与 desktop_ui.py 一致的浅色主题
-BG = '#f5f6f8'
+from paths import data_root
+from unipus_guard.accounts import AccountStore, paths_for
+from unipus_guard.config import AppConfig, atomic_write_json, parse_index_spec, read_json
+from unipus_runner import UnipusRunner
+from window_utils import place_in_work_area
+
 CARD = '#ffffff'
-ACCENT = '#2f6bff'
-ACCENT_DARK = '#2356d1'
 TEXT = '#1f2430'
-MUTED = '#8a919f'
-BORDER = '#e6e8ee'
+MUTED = '#6b7280'
+ACCENT = '#2f6bff'
 FONT = 'Microsoft YaHei UI'
-OK_GREEN = '#00a870'
-WARN_RED = '#d54941'
-WARN_AMBER = '#d48806'
-
-DATA_DIR = Path(__file__).resolve().parent / 'unipus-data'
+DATA_DIR = data_root() / 'unipus-data'
 CONFIG_PATH = DATA_DIR / 'ui-config.json'
 STATE_DIR = DATA_DIR / 'state'
-
 DEFAULTS = {
-    'url': '',
-    'units': 'all',
-    'minutes_per_node': 5,     # 每节挂多久（分钟）
-    'minutes_total': 120,      # 本次总共挂多久（分钟）
-    'rotate_minutes': 25,      # 每单元最多待多久后换单元（0 = 不换）
-    'answer_mode': 'api',      # 默认开接口答题（只填不交）
-    'submit': False,
-    'rate': 1.0,
-    'concurrency': 2,
+    'url': '', 'units': 'all', 'minutes_per_node': 5, 'minutes_total': 120,
+    'rotate_minutes': 25, 'answer_mode': 'off', 'submit': False, 'rate': 1.0, 'concurrency': 2,
+    'llm_base_url': 'https://api.deepseek.com/v1', 'llm_model': 'deepseek-chat',
 }
-
 ANSWER_LABELS = {
-    '不答题（只挂时长）': 'off',
-    '平台答案接口（推荐）': 'api',
-    '接口 + 大模型兜底': 'api_then_llm',
-    '只用大模型': 'llm',
+    '不答题（只学习）': 'off', '平台答案接口': 'api',
+    '平台接口 + DeepSeek 兜底': 'api_then_llm', 'DeepSeek 答题': 'llm',
 }
-
-STATUS_COLORS = {
-    '未登录': MUTED,
-    '就绪': OK_GREEN,
-    '运行中': ACCENT,
-    '排队中': WARN_AMBER,
-    '已完成': OK_GREEN,
-    '已停止': MUTED,
-    '出错': WARN_RED,
-    '登录中': WARN_AMBER,
+STATE_TEXT = {
+    'login': '正在登录', 'queued': '排队中', 'running': '学习中', 'stopping': '正在停止',
+    'ready': '已登录', 'done': '本次已结束', 'stopped': '已停止', 'error': '出现问题',
 }
-
-
-class AccountCard(tk.Frame):
-    """单个账号一行卡片：状态灯 + 进度 + 三个按钮。"""
-
-    def __init__(self, parent, name: str, on_login, on_start, on_stop, on_edit, on_delete):
-        super().__init__(parent, bg=CARD, highlightbackground=BORDER, highlightthickness=1, bd=0)
-        self.name = name
-        self.on_login = on_login
-        self.on_start = on_start
-        self.on_stop = on_stop
-        self.on_edit = on_edit
-        self.on_delete = on_delete
-
-        left = tk.Frame(self, bg=CARD)
-        left.pack(side='left', fill='x', expand=True, padx=(14, 0), pady=9)
-
-        top = tk.Frame(left, bg=CARD)
-        top.pack(anchor='w', fill='x')
-        self.dot = tk.Label(top, text='●', bg=CARD, fg=MUTED, font=(FONT, 10))
-        self.dot.pack(side='left')
-        self.title = tk.Label(top, text=name, bg=CARD, fg=TEXT, font=(FONT, 11, 'bold'))
-        self.title.pack(side='left', padx=(6, 8))
-        self.badge = tk.Label(top, text='未登录', bg=CARD, fg=MUTED, font=(FONT, 9))
-        self.badge.pack(side='left')
-
-        self.detail = tk.Label(left, text='点「登录」用这个号登录一次', bg=CARD, fg=MUTED,
-                               font=(FONT, 9), anchor='w')
-        self.detail.pack(anchor='w', pady=(2, 0))
-
-        right = tk.Frame(self, bg=CARD)
-        right.pack(side='right', padx=12, pady=9)
-        self.btn_login = ttk.Button(right, text='登录', width=6, command=lambda: self.on_login(self.name))
-        self.btn_login.pack(side='left', padx=3)
-        self.btn_start = ttk.Button(right, text='开始', width=6, style='Accent.TButton',
-                                    command=lambda: self.on_start(self.name))
-        self.btn_start.pack(side='left', padx=3)
-        self.btn_stop = ttk.Button(right, text='停止', width=6, state='disabled',
-                                   command=lambda: self.on_stop(self.name))
-        self.btn_stop.pack(side='left', padx=3)
-
-        for widget in (self, left, top, self.title, self.badge, self.detail):
-            widget.bind('<Button-3>', self._popup_menu)
-
-    def _popup_menu(self, event) -> None:
-        menu = tk.Menu(self, tearoff=0)
-        menu.add_command(label='设置这个号的单元 / 课页', command=lambda: self.on_edit(self.name))
-        menu.add_separator()
-        menu.add_command(label='删除账号', command=lambda: self.on_delete(self.name))
-        try:
-            menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            menu.grab_release()
-
-    def set(self, status: str, detail: str | None = None) -> None:
-        color = STATUS_COLORS.get(status, MUTED)
-        self.dot.configure(fg=color)
-        self.badge.configure(text=status, fg=color)
-        if detail is not None:
-            self.detail.configure(text=detail)
-        running = status in ('运行中', '排队中', '登录中')
-        self.btn_start.configure(state='disabled' if running else 'normal')
-        self.btn_stop.configure(state='normal' if status in ('运行中', '排队中') else 'disabled')
-        self.btn_login.configure(state='disabled' if running else 'normal')
 
 
 class UnipusPage(tk.Frame):
-    """侧边栏「U校园挂课」页面。"""
-
     def __init__(self, parent, app):
         super().__init__(parent, bg=CARD)
         self.app = app
-        self.events: queue.Queue = queue.Queue()
-        self.cards: dict[str, AccountCard] = {}
-        self.jobs: dict[str, dict] = {}          # name -> {thread, stop_event, status}
-        self.queue: list[str] = []
-        self._login_busy: set[str] = set()
-        self._advanced_open = False
-
-        self.var_minutes_node = tk.StringVar(value=str(DEFAULTS['minutes_per_node']))
-        self.var_minutes_total = tk.StringVar(value=str(DEFAULTS['minutes_total']))
-        self.var_answer = tk.StringVar(value='平台答案接口（推荐）')
-        self.var_submit = tk.BooleanVar(value=DEFAULTS['submit'])
-        self.var_rotate = tk.StringVar(value=str(DEFAULTS['rotate_minutes']))
-        self.var_concurrency = tk.StringVar(value=str(DEFAULTS['concurrency']))
-        self.var_units = tk.StringVar(value=DEFAULTS['units'])
-        self.var_url = tk.StringVar(value='')
-        self.var_rate = tk.StringVar(value=str(DEFAULTS['rate']))
-        self.var_status = tk.StringVar(value='就绪')
-
-        self._build()
+        self.store = AccountStore.load(STATE_DIR)
+        self.runner = UnipusRunner()
+        self.course_data = {}
+        self._verified = set()
+        self._advanced = None
+        self._accounts_window = None
+        self._poll_id = None
+        self._closed = False
+        self.account = tk.StringVar()
+        self.status = tk.StringVar(value='第 1 步：点击“登录 U校园”，在浏览器中完成登录。')
+        self.var_status = self.status
+        self.var_minutes_node = tk.StringVar(value='5')
+        self.var_minutes_total = tk.StringVar(value='120')
+        self.var_rotate = tk.StringVar(value='25')
+        self.var_rate = tk.StringVar(value='1.0')
+        self.var_concurrency = tk.StringVar(value='2')
+        self.var_units = tk.StringVar(value='all')
+        self.var_url = tk.StringVar()
+        self.var_answer = tk.StringVar(value=next(iter(ANSWER_LABELS)))
+        self.var_submit = tk.BooleanVar(value=False)
+        self.var_api_key = tk.StringVar()  # 与课程学习一致：Key 只在本次打开期间使用。
+        self.var_llm_base = tk.StringVar(value=DEFAULTS['llm_base_url'])
+        self.var_llm_model = tk.StringVar(value=DEFAULTS['llm_model'])
         self._load_config()
+        self._build()
         self._refresh_accounts()
-        self.after(300, self._drain_events)
+        for var in (self.var_minutes_node, self.var_minutes_total, self.var_answer,
+                    self.var_submit, self.var_units, self.var_rate, self.var_api_key):
+            var.trace_add('write', lambda *_: self._refresh_summary())
+        self._poll_id = self.app.after(200, self.poll)
 
-    # ------------------------------------------------------------------ 组件
-    def _card(self, parent, title: str | None = None, **pack) -> tk.Frame:
-        frame = tk.Frame(parent, bg=CARD, highlightbackground=BORDER, highlightthickness=1, bd=0)
-        frame.pack(fill='x', pady=(0, 10), **pack)
-        if title:
-            tk.Label(frame, text=title, bg=CARD, fg=TEXT, font=(FONT, 11, 'bold')).pack(
-                anchor='w', padx=14, pady=(10, 4)
-            )
-        return frame
+    def _label(self, parent, text, **kwargs):
+        return tk.Label(parent, text=text, bg=CARD, fg=TEXT, font=(FONT, 10), **kwargs)
 
-    def _build(self) -> None:
-        head = tk.Frame(self, bg=CARD)
-        head.pack(fill='x')
-        left = tk.Frame(head, bg=CARD)
-        left.pack(side='left')
-        tk.Label(left, text='U校园挂课', bg=CARD, fg=TEXT, font=(FONT, 20, 'bold')).pack(anchor='w')
-        tk.Label(left, text='挂学习时长 · 点弹窗 · 换单元 · 能拿到答案的题自动填',
-                 bg=CARD, fg=MUTED, font=(FONT, 10)).pack(anchor='w', pady=(2, 12))
-        right = tk.Frame(head, bg=CARD)
-        right.pack(side='right', pady=(6, 0))
-        ttk.Button(right, text='打开数据目录', command=self.open_data_dir).pack(side='right')
-        ttk.Button(right, text='查看日志', command=self.open_log).pack(side='right', padx=6)
-
-        # --- 账号 ---
-        acc_head = tk.Frame(self, bg=CARD)
-        acc_head.pack(fill='x', pady=(0, 6))
-        tk.Label(acc_head, text='账号', bg=CARD, fg=TEXT, font=(FONT, 11, 'bold')).pack(side='left')
-        ttk.Button(acc_head, text='+ 添加账号', command=self.add_account).pack(side='left', padx=10)
-
-        self.accounts_box = tk.Frame(self, bg=CARD)
-        self.accounts_box.pack(fill='x')
-
-        # --- 简单参数 ---
-        simple = self._card(self, '怎么挂')
-        row = tk.Frame(simple, bg=CARD)
-        row.pack(fill='x', padx=14, pady=(2, 4))
-
-        tk.Label(row, text='每节挂', bg=CARD, fg=TEXT, font=(FONT, 10)).pack(side='left')
-        ttk.Spinbox(row, from_=1, to=60, width=4, textvariable=self.var_minutes_node).pack(side='left', padx=4)
-        tk.Label(row, text='分钟　共挂', bg=CARD, fg=TEXT, font=(FONT, 10)).pack(side='left')
-        ttk.Spinbox(row, from_=10, to=720, increment=10, width=5,
-                    textvariable=self.var_minutes_total).pack(side='left', padx=4)
-        tk.Label(row, text='分钟　　答题', bg=CARD, fg=TEXT, font=(FONT, 10)).pack(side='left')
-        ttk.Combobox(row, textvariable=self.var_answer, values=list(ANSWER_LABELS), state='readonly',
-                     width=18).pack(side='left', padx=4)
-        ttk.Checkbutton(row, text='自动提交（慎用）', variable=self.var_submit).pack(side='left', padx=(10, 0))
-
-        self.advanced_toggle = ttk.Button(simple, text='▼ 高级设置', command=self.toggle_advanced)
-        self.advanced_toggle.pack(anchor='w', padx=14, pady=(6, 0))
-
-        self.advanced = tk.Frame(simple, bg=CARD)
-        grid = tk.Frame(self.advanced, bg=CARD)
-        grid.pack(fill='x', padx=14, pady=(8, 2))
-
-        def lab(text, r, c):
-            tk.Label(grid, text=text, bg=CARD, fg=MUTED, font=(FONT, 9)).grid(
-                row=r, column=c, sticky='w', padx=(0, 6), pady=4)
-
-        lab('每单元最多待（分钟，0=不换）', 0, 0)
-        ttk.Spinbox(grid, from_=0, to=120, increment=5, width=6, textvariable=self.var_rotate).grid(row=0, column=1, sticky='w')
-        lab('同时开几个浏览器', 0, 2)
-        ttk.Spinbox(grid, from_=1, to=6, width=4, textvariable=self.var_concurrency).grid(row=0, column=3, sticky='w')
-        lab('视频倍速', 0, 4)
-        ttk.Spinbox(grid, from_=0.5, to=4, increment=0.25, width=5, textvariable=self.var_rate).grid(row=0, column=5, sticky='w')
-
-        lab('单元（all / 1 / 1,3 / 2-4）', 1, 0)
-        ttk.Entry(grid, textvariable=self.var_units, width=12).grid(row=1, column=1, sticky='w')
-        lab('公共课页 URL（留空用内置课程）', 1, 2)
-        ttk.Entry(grid, textvariable=self.var_url, width=46).grid(row=1, column=3, columnspan=3, sticky='we')
-
-        # --- 操作 ---
-        bar = tk.Frame(self, bg=CARD)
-        bar.pack(fill='x', pady=(2, 8))
-        self.btn_all = ttk.Button(bar, text='全部开始', style='Accent.TButton', command=self.start_all)
-        self.btn_all.pack(side='left')
-        self.btn_all_stop = ttk.Button(bar, text='全部停止', command=self.stop_all, state='disabled')
-        self.btn_all_stop.pack(side='left', padx=8)
-        tk.Label(bar, textvariable=self.var_status, bg=CARD, fg=MUTED, font=(FONT, 9),
-                 wraplength=620, justify='left').pack(side='left', padx=10)
-
-        # --- 日志 ---
-        log_card = self._card(self, '日志')
-        box = tk.Frame(log_card, bg=CARD)
-        box.pack(fill='both', expand=True, padx=14, pady=(0, 12))
-        self.log = tk.Text(box, height=9, bg='#fbfcfe', fg=TEXT, font=('Consolas', 9),
-                           relief='flat', wrap='word')
-        scroll = ttk.Scrollbar(box, orient='vertical', command=self.log.yview)
-        self.log.configure(yscrollcommand=scroll.set)
-        self.log.pack(side='left', fill='both', expand=True)
+    def _build(self):
+        tk.Label(self, text='U校园学习', bg=CARD, fg=TEXT, font=(FONT, 20, 'bold')).pack(anchor='w')
+        tk.Label(self, text='登录 → 选择课程 → 开始学习 · 下次可使用已保存的账号和课程',
+                 bg=CARD, fg=MUTED, font=(FONT, 10)).pack(anchor='w', pady=(2, 16))
+        step1 = tk.Frame(self, bg=CARD)
+        step1.pack(fill='x')
+        self._label(step1, '① 登录').pack(side='left', padx=(0, 12))
+        self.account_picker = ttk.Combobox(step1, textvariable=self.account, state='readonly', width=15)
+        self.account_picker.pack(side='left')
+        self.account_picker.bind('<<ComboboxSelected>>', self.change_account)
+        self.login_button = ttk.Button(step1, text='登录 U校园', style='Accent.TButton', command=self.login)
+        self.login_button.pack(side='left', padx=8)
+        ttk.Button(step1, text='账号管理…', command=self.open_accounts).pack(side='left')
+        self.login_hint = tk.Label(self, bg=CARD, fg=MUTED, anchor='w', font=(FONT, 9))
+        self.login_hint.pack(fill='x', pady=(5, 0))
+        # 先分配底部操作区，课程列表使用剩余空间，矮窗口也能看见停止与状态。
+        self.run_section = tk.Frame(self, bg=CARD)
+        self.run_section.pack(side='bottom', fill='x', pady=(12, 0))
+        step2 = tk.Frame(self, bg=CARD)
+        step2.pack(fill='both', expand=True, pady=(12, 0))
+        top = tk.Frame(step2, bg=CARD)
+        top.pack(fill='x')
+        self._label(top, '② 选择课程').pack(side='left')
+        self.refresh_button = ttk.Button(top, text='刷新课程', command=self.login)
+        self.refresh_button.pack(side='right')
+        self.link_button = ttk.Button(top, text='粘贴课程链接…', command=self.paste_course_link)
+        self.link_button.pack(side='right', padx=6)
+        self.course_hint = tk.Label(step2, text='登录后自动读取“我的课程”，点击选择要学习的一门。',
+                                    bg=CARD, fg=MUTED, anchor='w', font=(FONT, 9))
+        self.course_hint.pack(fill='x', pady=(5, 6))
+        box = tk.Frame(step2, bg=CARD)
+        box.pack(fill='both', expand=True)
+        self.course_list = tk.Listbox(box, selectmode='browse', height=5, exportselection=False,
+                                     font=(FONT, 10), activestyle='none', relief='solid', bd=1,
+                                     selectbackground=ACCENT, selectforeground='white')
+        self.course_list.pack(side='left', fill='both', expand=True)
+        scroll = ttk.Scrollbar(box, command=self.course_list.yview)
         scroll.pack(side='right', fill='y')
-        self.log.configure(state='disabled')
+        self.course_list.configure(yscrollcommand=scroll.set)
+        self.course_list.bind('<<ListboxSelect>>', self.select_course)
+        step3 = tk.Frame(self.run_section, bg=CARD)
+        step3.pack(fill='x')
+        options = tk.Frame(step3, bg=CARD)
+        options.pack(fill='x')
+        self._label(options, '③ 开始学习').pack(side='left')
+        self.details_button = ttk.Button(options, text='运行详情 ▸', command=self.toggle_details)
+        self.details_button.pack(side='right')
+        self.advanced_button = ttk.Button(options, text='高级设置…', command=self.open_advanced)
+        self.advanced_button.pack(side='right', padx=6)
+        row = tk.Frame(step3, bg=CARD)
+        row.pack(fill='x', pady=(8, 0))
+        self._label(row, '本次学习').pack(side='left')
+        self.duration = ttk.Spinbox(row, from_=1, to=1440, increment=30, width=5,
+                                   textvariable=self.var_minutes_total)
+        self.duration.pack(side='left', padx=5)
+        self._label(row, '分钟').pack(side='left', padx=(0, 14))
+        self.start_button = ttk.Button(row, text='开始学习', style='Accent.TButton', command=self.start)
+        self.start_button.pack(side='left')
+        self.stop_button = ttk.Button(row, text='停止', command=self.stop)
+        self.stop_button.pack(side='left', padx=6)
+        self.summary = tk.Label(self.run_section, bg=CARD, fg=MUTED, anchor='w', justify='left',
+                                wraplength=680, font=(FONT, 9))
+        self.summary.pack(fill='x', pady=(9, 0))
+        self.status_label = tk.Label(self.run_section, textvariable=self.status, bg=CARD, fg=TEXT,
+                                     anchor='w', justify='left', wraplength=680, font=(FONT, 10, 'bold'))
+        self.status_label.pack(fill='x', pady=(6, 4))
+        self.details = tk.Frame(self.run_section, bg=CARD)
+        toolbar = tk.Frame(self.details, bg=CARD)
+        toolbar.pack(fill='x', pady=(5, 4))
+        ttk.Button(toolbar, text='打开日志目录', command=self.open_log).pack(side='left')
+        ttk.Button(toolbar, text='打开数据目录', command=self.open_data_dir).pack(side='left', padx=6)
+        self.output = tk.Text(self.details, height=6, state='disabled', wrap='word', font=(FONT, 9))
+        self.output.pack(fill='both', expand=True)
 
-    def toggle_advanced(self) -> None:
-        self._advanced_open = not self._advanced_open
-        if self._advanced_open:
-            self.advanced.pack(fill='x')
-            self.advanced_toggle.configure(text='▲ 收起高级设置')
-        else:
-            self.advanced.pack_forget()
-            self.advanced_toggle.configure(text='▼ 高级设置')
+    def _data(self, name=None):
+        name = name or self.account.get()
+        if name not in self.course_data:
+            account = self.store.get(name)
+            data = read_json(paths_for(account, STATE_DIR).state / 'desktop-course.json', {}) if account else {}
+            data = data if isinstance(data, dict) else {}
+            data.setdefault('courses', [])
+            if account and not data.get('selected'):
+                old_url = account.url or self.var_url.get().strip()
+                if old_url:
+                    data['manual'] = data['selected'] = {'title': '已保存的课程链接', 'url': old_url, 'book': ''}
+            self.course_data[name] = data
+        return self.course_data[name]
 
-    # ------------------------------------------------------------------ 状态
-    @property
-    def store(self):
-        from unipus_guard.accounts import AccountStore
-
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        if not hasattr(self, '_store'):
-            self._store = AccountStore.load(STATE_DIR)
-        return self._store
-
-    def _base_config(self):
-        from unipus_guard.config import AppConfig
-
-        cfg = AppConfig()
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        url = self.var_url.get().strip()
-        if url:
-            cfg.target.url = url
-        cfg.target.units = self.var_units.get().strip() or 'all'
-        cfg.dwell.seconds = max(30.0, self._num(self.var_minutes_node, 5) * 60)
-        cfg.dwell.minutes = max(1.0, self._num(self.var_minutes_total, 120))
-        cfg.dwell.rate = self._num(self.var_rate, 1.0)
-        cfg.target.rotate_minutes = self._num(self.var_rotate, 25)
-        cfg.target.order = 'rotate' if cfg.target.rotate_minutes > 0 else 'linear'
-        cfg.answer.mode = ANSWER_LABELS.get(self.var_answer.get(), 'api')
-        cfg.answer.submit = bool(self.var_submit.get())
-        cfg.log_dir = str(DATA_DIR / 'logs')
-        cfg.state_dir = str(STATE_DIR)
-        cfg.browser.profile_dir = str(DATA_DIR / 'browser-profile')
-        return cfg
-
-    def _login_state(self, name: str) -> tuple[bool, str]:
-        """看这个账号的 Cookie 备份还在不在、有没有过期。"""
-        from unipus_guard.accounts import paths_for
-        from unipus_guard.config import read_json
-
+    def _save_course(self, name=None):
+        name = name or self.account.get()
         account = self.store.get(name)
-        if account is None:
-            return False, '未登录'
-        paths = paths_for(account, STATE_DIR)
-        data = read_json(paths.state / 'cookies.json', None) or {}
-        cookies = data.get('cookies') or []
-        now = time.time()
-        alive = 0
-        for cookie in cookies:
+        if account:
             try:
-                if float(cookie.get('expires') or 0) > now:
-                    alive += 1
+                atomic_write_json(paths_for(account, STATE_DIR).state / 'desktop-course.json', self._data(name))
+            except OSError:
+                self.status.set('课程选择暂未保存，请检查数据目录的写入权限。')
+
+    def selected_course(self, name=None):
+        return self._data(name).get('selected') or {}
+
+    def _course_rows(self, name=None):
+        data = self._data(name)
+        rows = [{'title': c['title'], 'book': c['title'], 'url': ''}
+                for c in data.get('courses', []) if isinstance(c, dict) and c.get('title')]
+        if data.get('manual'):
+            rows.append(data['manual'])
+        return rows
+
+    def _render_courses(self):
+        self.course_list.configure(state='normal')
+        self.course_list.delete(0, 'end')
+        selected = self.selected_course()
+        rows = self._course_rows()
+        for index, row in enumerate(rows):
+            self.course_list.insert('end', row['title'] + ('（课程链接）' if row.get('url') else ''))
+            if row == selected:
+                self.course_list.selection_set(index)
+        self.course_hint.configure(text=(f'共 {len(rows)} 门，点击选择一门课程。' if rows else
+                                          '还没有课程。请先登录；读取不到时可点击“粘贴课程链接…”。'))
+
+    def set_courses(self, name, courses):
+        data = self._data(name)
+        data['courses'] = courses
+        rows = self._course_rows(name)
+        if data.get('selected') not in rows:
+            data['selected'] = rows[0] if len(rows) == 1 else {}
+        self._save_course(name)
+        if name == self.account.get():
+            self._render_courses()
+            self._update_controls()
+
+    def select_course(self, event=None):
+        if self.runner.active(self.account.get()):
+            return
+        selection = self.course_list.curselection()
+        if selection:
+            self._data()['selected'] = self._course_rows()[selection[0]]
+            self._save_course()
+        self._update_controls()
+
+    def _refresh_accounts(self):
+        names = [a.name for a in self.store.accounts]
+        self.account_picker.configure(values=names)
+        if self.account.get() not in names:
+            self.account.set(names[0] if names else '')
+        self.change_account()
+
+    def change_account(self, event=None):
+        self._render_courses()
+        job = self.runner.jobs.get(self.account.get())
+        self.status.set(job.detail if job else self._next_step())
+        self._update_controls()
+
+    def _login_state(self, name):
+        if name in self._verified:
+            return True, '已登录 · 选择课程后即可开始'
+        account = self.store.get(name)
+        if not account:
+            return False, '请先添加账号'
+        paths = paths_for(account, STATE_DIR)
+        raw = read_json(paths.state / 'cookies.json', {}) or {}
+        for cookie in raw.get('cookies', []):
+            try:
+                if (cookie.get('name') and cookie.get('value') and
+                        float(cookie.get('expires', -1)) > time.time()):
+                    return True, '已保存登录 · 开始时会自动验证，失效时请重新登录'
             except (TypeError, ValueError):
                 continue
-        if alive:
-            return True, f'已登录（{alive} 条 Cookie）'
-        if cookies:
-            return False, '登录已过期'
-        # 没有 Cookie 备份，但 profile 里可能有浏览器自己存的登录态：
-        # 这种叫「待确认」，允许开始（开始后会自己带上 profile 的 Cookie）。
-        profile = paths.profile / 'Default' / 'Cookies'
-        try:
-            if profile.exists() and profile.stat().st_size > 4096:
-                return True, '待确认（profile 里有登录数据，没备份 Cookie）'
-        except OSError:
-            pass
-        return False, '未登录'
+        return False, '未登录 · 点击“登录 U校园”，在浏览器中扫码或输入密码'
 
-    def _refresh_accounts(self) -> None:
-        for widget in self.accounts_box.winfo_children():
-            widget.destroy()
-        self.cards.clear()
-        for account in self.store.accounts:
-            card = AccountCard(self.accounts_box, account.name, self.login_account,
-                               self.start_account, self.stop_account, self.edit_account,
-                               self.remove_account)
-            card.pack(fill='x', pady=(0, 6))
-            self.cards[account.name] = card
-            job = self.jobs.get(account.name)
-            if job and job.get('status') in ('运行中', '排队中'):
-                card.set(job['status'], job.get('detail', ''))
-                continue
-            ok, text = self._login_state(account.name)
-            flags = []
-            if account.units:
-                flags.append(f'单元 {account.units}')
-            if account.url:
-                flags.append('自带课页')
-            suffix = '　·　' + '，'.join(flags) if flags else ''
-            if ok:
-                card.set('就绪', text + suffix)
-            else:
-                card.set('未登录', f'{text}，点「登录」用这个号登录一次' + suffix)
+    def _next_step(self):
+        if not self._login_state(self.account.get())[0]:
+            return '第 1 步：点击“登录 U校园”，在浏览器中完成登录。'
+        if not self.selected_course():
+            return '第 2 步：请选择一门课程；没有列表时可刷新课程或粘贴课程链接。'
+        return '第 3 步：设置本次学习时长，点击“开始学习”。'
 
-        self._update_buttons()
+    def _update_controls(self):
+        name = self.account.get()
+        busy = self.runner.active(name)
+        job = self.runner.jobs.get(name)
+        logged_in, hint = self._login_state(name)
+        self.login_hint.configure(text=job.detail if busy else hint)
+        self.login_button.configure(text='登录中…' if busy and job.kind == 'login' else '登录 U校园',
+                                    state='disabled' if busy or not name else 'normal')
+        self.refresh_button.configure(state='disabled' if busy or not logged_in else 'normal')
+        self.link_button.configure(state='disabled' if busy or not name else 'normal')
+        self.course_list.configure(state='disabled' if busy else 'normal')
+        self.duration.configure(state='disabled' if busy else 'normal')
+        self.start_button.configure(state='normal' if not busy and logged_in and self.selected_course() else 'disabled')
+        self.stop_button.configure(state='normal' if busy and job.status != 'stopping' else 'disabled')
+        self._refresh_summary()
+        self._refresh_manager()
 
-    def _update_buttons(self) -> None:
-        running = [n for n, j in self.jobs.items() if j.get('status') == '运行中']
-        self.btn_all_stop.configure(state='normal' if running or self.queue else 'disabled')
-
-    # ------------------------------------------------------------------ 账号维护
-    def add_account(self) -> None:
-        name = simpledialog.askstring('添加账号', '这个账号叫什么？（例如：主号 / 室友）', parent=self)
-        if not name or not name.strip():
+    def _refresh_summary(self):
+        if not hasattr(self, 'summary'):
             return
-        name = name.strip()
-        try:
-            self.store.add(name)
-        except ValueError as exc:
-            messagebox.showerror('添加失败', str(exc))
-            return
-        self._refresh_accounts()
-        self.var_status.set(f'已添加「{name}」，先点它那行的「登录」。')
-        self._append(f'已添加账号「{name}」')
+        course = self.selected_course()
+        mode = self.var_answer.get().split('（')[0]
+        submit = ' · 自动提交已开启' if self.var_submit.get() and ANSWER_LABELS.get(self.var_answer.get()) != 'off' else ''
+        minutes = self.var_minutes_total.get()
+        job = self.runner.jobs.get(self.account.get())
+        if job and job.kind == 'study' and self.runner.active(job.name):
+            minutes = f'{job.config.dwell.minutes:g}'
+            mode = next(label for label, value in ANSWER_LABELS.items() if value == job.config.answer.mode).split('（')[0]
+            submit = ' · 自动提交已开启' if job.config.answer.submit else ''
+        needs_key = ANSWER_LABELS.get(self.var_answer.get()) in ('llm', 'api_then_llm')
+        key = self.var_api_key.get().strip() or os.environ.get('UNIPUS_LLM_KEY', '').strip()
+        if job and job.kind == 'study' and self.runner.active(job.name):
+            needs_key = job.config.answer.mode in ('llm', 'api_then_llm')
+            key = job.config.answer.resolved_llm_key()
+        hint = '\n请在“高级设置…”中填写 DeepSeek API Key。' if needs_key and not key else ''
+        self.summary.configure(text=(f"当前选择：{self.account.get()} · {course.get('title') or '尚未选择课程'}\n"
+                                     f"学习设置：{minutes} 分钟 · {mode}{submit}{hint}"))
 
-    def edit_account(self, name: str) -> None:
+    def _allow(self):
+        ensure = getattr(self.app, '_ensure_disclaimer', None)
+        return ensure is None or ensure('同意并继续')
+
+    def login(self, name=None):
+        name = name or self.account.get()
         account = self.store.get(name)
-        if account is None:
+        if not account or not self._allow():
             return
-        units = simpledialog.askstring('单元（可空）', f'{name} 的单元范围：all / 1 / 1,3 / 2-4（留空 = 公共设置）',
-                                       initialvalue=account.units, parent=self)
-        if units is None:
+        try:
+            self.runner.login(account, self._base_config(validate=False))
+        except ValueError as exc:
+            self.status.set(str(exc))
             return
-        url = simpledialog.askstring('课页 URL（可空）', f'{name} 的课页地址（留空 = 公共设置）',
-                                     initialvalue=account.url, parent=self)
+        self.status.set(f'「{name}」：请在浏览器中完成登录，课程列表会自动读取。')
+        self._update_controls()
+
+    def start(self, name=None):
+        name = name or self.account.get()
+        if not self._login_state(name)[0]:
+            self.status.set('请先点击“登录 U校园”完成登录。')
+            return False
+        course = self.selected_course(name)
+        if not course:
+            self.status.set('请先选择课程；读取不到时可刷新课程或粘贴课程链接。')
+            return False
+        if not self._allow():
+            return False
+        try:
+            cfg = self._base_config()
+            cfg.target.book = course.get('book', '')
+            cfg.target.url = course.get('url') or cfg.target.course_page
+            if cfg.answer.mode in ('llm', 'api_then_llm') and not cfg.answer.resolved_llm_key():
+                raise ValueError('请打开“高级设置…”，填写 DeepSeek API Key 后再开始。')
+            account = replace(self.store.get(name), url=course.get('url', ''))
+            errors = cfg.validate()
+            if errors:
+                raise ValueError('\n'.join(errors))
+            self.runner.concurrency = int(self.var_concurrency.get())
+            self.runner.start(account, cfg)
+        except (ValueError, TypeError) as exc:
+            messagebox.showerror('无法开始学习', str(exc), parent=self)
+            return False
+        self._save_config()
+        job = self.runner.jobs.get(name)
+        action = '排队等待学习' if job and job.status == 'queued' else '正在开始'
+        self.status.set(f'「{name}」：{action}《{course["title"]}》…')
+        self._update_controls()
+        return True
+
+    def stop(self, name=None):
+        self.runner.stop(name or self.account.get())
+        self.status.set('正在停止并关闭浏览器，请稍候…')
+        self._update_controls()
+
+    def stop_all(self):
+        self.runner.stop_all()
+        self.status.set('已取消排队，正在停止所有账号…')
+        self._update_controls()
+
+    def start_all(self):
+        ready = [a.name for a in self.store.accounts if a.enabled and not self.runner.active(a.name)
+                 and self._login_state(a.name)[0] and self.selected_course(a.name)]
+        started = sum(bool(self.start(name)) for name in ready)
+        self.status.set(f'已安排 {started} 个账号；未登录、未选课或正在运行的账号已跳过。')
+
+    def paste_course_link(self):
+        if self.runner.active(self.account.get()):
+            return
+        url = simpledialog.askstring('粘贴课程链接',
+            '在 U校园浏览器中打开要学习的课程，复制地址栏的完整链接粘贴到这里。\n'
+            '需要课程内容页（ucontent.unipus.cn），请勿粘贴登录页或“我的课程”页。',
+            initialvalue=self.selected_course().get('url', ''), parent=self)
         if url is None:
             return
-        account.units = units.strip()
-        account.url = url.strip()
-        self.store.save()
-        self._refresh_accounts()
-        self._append(f'[{name}] 已更新单元/课页设置')
-
-    def remove_account(self, name: str) -> None:
-        if name in self.jobs and self.jobs[name].get('status') == '运行中':
-            messagebox.showinfo('正在运行', '先停止这个账号再删。')
+        url = url.strip()
+        if not self._valid_url(url):
+            messagebox.showerror('课程链接不正确', '请粘贴 ucontent.unipus.cn 的完整课程内容页链接。', parent=self)
             return
-        if not messagebox.askyesno('删除账号', f'从清单里删除「{name}」？\n（不删已下载的数据目录）'):
-            return
-        self.store.remove(name)
-        self.jobs.pop(name, None)
-        self._refresh_accounts()
-        self._append(f'已删除账号「{name}」')
-
-    # ------------------------------------------------------------------ 登录
-    def login_account(self, name: str) -> None:
-        if name in self._login_busy:
-            return
-        account = self.store.get(name)
-        if account is None:
-            return
-        self._save_config()
-        base = self._base_config()
-        self._login_busy.add(name)
-        self.cards[name].set('登录中', '正在打开浏览器……请在窗口里登录这个号')
-        self.var_status.set(f'「{name}」：登录窗口已打开，登录完回到这里')
-
-        def work():
-            try:
-                from unipus_guard.accounts import config_for
-                from unipus_guard.logging_setup import configure_logging
-                from unipus_guard.session import describe, open_course
-
-                cfg = config_for(account, base)
-                logger = configure_logging(cfg.log_dir, name='unipus_guard', console=False)
-                session = open_course(cfg, logger, timeout=300)
-                try:
-                    self.events.put(('login_result', (name, session.ok, describe(session))))
-                finally:
-                    session.close()
-            except Exception as exc:
-                self.events.put(('login_result', (name, False, f'登录出错：{exc}')))
-            finally:
-                self._login_busy.discard(name)
-
-        threading.Thread(target=work, daemon=True).start()
-
-    # ------------------------------------------------------------------ 运行
-    def _concurrency(self) -> int:
-        return max(1, min(6, int(self._num(self.var_concurrency, 2))))
-
-    def start_all(self) -> None:
-        self._save_config()
-        ready, need_login = [], []
-        for account in self.store.accounts:
-            if not account.enabled:
-                continue
-            ok, _ = self._login_state(account.name)
-            (ready if ok else need_login).append(account.name)
-        if not ready:
-            self.var_status.set('没有已登录的账号：点某一行的「登录」登录一次再开始')
-            self._append('全部开始被跳过：当前没有已登录的账号')
-            return
-        if need_login:
-            self._append(f'跳过未登录账号：{"、".join(need_login)}')
-            self.var_status.set(f'已跳过未登录：{"、".join(need_login)}')
-        for name in ready:
-            self.start_account(name)
-        self._append(f'全部开始：{len(ready)} 个账号（并发 {self._concurrency()}）')
-
-    def start_account(self, name: str) -> None:
-        job = self.jobs.get(name)
-        if job and job.get('status') in ('运行中', '排队中'):
-            return
-        ok, text = self._login_state(name)
-        if not ok:
-            self.cards[name].set('未登录', f'{text}，点「登录」先用这个号登录一次')
-            self.var_status.set(f'「{name}」还没登录：先点它那行的「登录」')
-            self._append(f'[{name}] 开始被跳过：未登录')
-            return
-
-        self._save_config()
-        base = self._base_config()
-        errors = base.validate()
-        if errors:
-            messagebox.showerror('参数有问题', '\n- '.join(errors))
-            return
-
-        self.jobs[name] = {'status': '排队中', 'detail': '等待空闲浏览器', 'stop_event': threading.Event()}
-        self.queue.append(name)
-        self._pump()
-        self._update_buttons()
-
-    def _pump(self) -> None:
-        """按并发上限把队列里的账号放出去跑。"""
-        while self.queue and len([j for j in self.jobs.values() if j.get('status') == '运行中']) < self._concurrency():
-            name = self.queue.pop(0)
-            job = self.jobs.get(name)
-            if job is None:
-                continue
-            job['status'] = '运行中'
-            job['detail'] = '启动浏览器…'
-            if name in self.cards:
-                self.cards[name].set('运行中', '启动浏览器…')
-            self.var_status.set(f'「{name}」运行中')
-            threading.Thread(target=self._run_job, args=(name, job), daemon=True).start()
-
-    def _run_job(self, name: str, job: dict) -> None:
-        from unipus_guard.accounts import config_for
-        from unipus_guard.events import EventBus
-        from unipus_guard.logging_setup import configure_logging
-        from unipus_guard.multi import TaggedBus
-        from unipus_guard.runner import Runner
-
-        account = self.store.get(name)
-        if account is None:
-            return
-        base = self._base_config()
-        cfg = config_for(account, base)
-        bus = EventBus()
-        bus.subscribe(lambda payload, n=name: self.events.put(('event', (n, payload))))
-        logger = configure_logging(cfg.log_dir, name='unipus_guard', console=False)
-        try:
-            Runner(cfg, TaggedBus(bus, name), logger, stop_event=job['stop_event']).run()
-            job['status'] = '已停止' if job['stop_event'].is_set() else '已完成'
-        except Exception as exc:
-            job['status'] = '出错'
-            job['detail'] = str(exc)[:120]
-            self.events.put(('job_error', (name, str(exc))))
-        finally:
-            self.events.put(('job_done', (name, job['status'])))
-            self._pump()
-
-    def stop_account(self, name: str) -> None:
-        job = self.jobs.get(name)
-        if not job:
-            return
-        job['stop_event'].set()
-        if job.get('status') == '排队中':
-            if name in self.queue:
-                self.queue.remove(name)
-            job['status'] = '已停止'
-            if name in self.cards:
-                self.cards[name].set('已停止', '已从队列移除')
-        else:
-            job['detail'] = '正在停止…'
-            if name in self.cards:
-                self.cards[name].set('运行中', '正在停止…')
-        self._append(f'[{name}] 已请求停止')
-        self._update_buttons()
-
-    def stop_all(self) -> None:
-        self.queue.clear()
-        for name, job in self.jobs.items():
-            if job.get('status') in ('运行中', '排队中'):
-                job['stop_event'].set()
-                if name in self.cards:
-                    self.cards[name].set('运行中' if job['status'] == '运行中' else '已停止',
-                                         '正在停止…' if job['status'] == '运行中' else '已从队列移除')
-        self._append('已请求全部停止')
-        self._update_buttons()
-
-    # ------------------------------------------------------------------ 配置
-    def _load_config(self) -> None:
-        try:
-            data = json.loads(CONFIG_PATH.read_text(encoding='utf-8'))
-        except Exception:
-            data = {}
-        merged = {**DEFAULTS, **data}
-        self.var_minutes_node.set(str(merged.get('minutes_per_node', 5)))
-        self.var_minutes_total.set(str(merged.get('minutes_total', 120)))
-        self.var_rotate.set(str(merged.get('rotate_minutes', 25)))
-        self.var_rate.set(str(merged.get('rate', 1.0)))
-        self.var_concurrency.set(str(merged.get('concurrency', 2)))
-        self.var_units.set(str(merged.get('units', 'all')))
-        self.var_url.set(str(merged.get('url', '')))
-        mode = merged.get('answer_mode', 'api')
-        for label, value in ANSWER_LABELS.items():
-            if value == mode:
-                self.var_answer.set(label)
-                break
-        self.var_submit.set(bool(merged.get('submit', False)))
-
-    def _save_config(self) -> None:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        payload = {
-            'minutes_per_node': self._num(self.var_minutes_node, 5),
-            'minutes_total': self._num(self.var_minutes_total, 120),
-            'rotate_minutes': self._num(self.var_rotate, 25),
-            'rate': self._num(self.var_rate, 1.0),
-            'concurrency': int(self._num(self.var_concurrency, 2)),
-            'units': self.var_units.get().strip() or 'all',
-            'url': self.var_url.get().strip(),
-            'answer_mode': ANSWER_LABELS.get(self.var_answer.get(), 'api'),
-            'submit': bool(self.var_submit.get()),
-        }
-        try:
-            CONFIG_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
-            self.store.concurrency = payload['concurrency']
-            self.store.save()
-        except Exception:
-            pass
+        course = {'title': '手动选择的课程', 'url': url, 'book': ''}
+        self._data()['manual'] = self._data()['selected'] = course
+        self._save_course()
+        self._render_courses()
+        self.status.set(self._next_step())
+        self._update_controls()
 
     @staticmethod
-    def _num(var, default: float) -> float:
+    def _valid_url(url):
         try:
-            return float(str(var.get()).strip())
-        except (TypeError, ValueError):
-            return default
+            parsed = urlsplit(url)
+            return (parsed.scheme in ('http', 'https') and parsed.hostname == 'ucontent.unipus.cn'
+                    and parsed.path not in ('', '/') and not parsed.username and not parsed.password)
+        except ValueError:
+            return False
 
-    # ------------------------------------------------------------------ 杂项
-    def open_data_dir(self) -> None:
-        import os
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
+    def _base_config(self, validate=True):
+        cfg = AppConfig()
+
+        def number(var, label, default, lo, hi, integer=False):
+            try:
+                value = float(var.get().strip())
+                if not math.isfinite(value) or not lo <= value <= hi or (integer and not value.is_integer()):
+                    raise ValueError()
+                return int(value) if integer else value
+            except (ValueError, TypeError):
+                if validate:
+                    raise ValueError(f'{label}请填写 {lo:g}–{hi:g} 之间的' + ('整数。' if integer else '数字。')) from None
+                return default
+
+        cfg.dwell.minutes = number(self.var_minutes_total, '本次学习时长', 120, 1, 1440)
+        cfg.dwell.seconds = number(self.var_minutes_node, '每节停留时间', 5, .5, 60) * 60
+        cfg.dwell.rate = number(self.var_rate, '视频倍速', 1, .5, 16)
+        cfg.target.rotate_minutes = number(self.var_rotate, '切换单元间隔', 25, 0, 180)
+        number(self.var_concurrency, '同时运行账号数', 2, 1, 6, integer=True)
+        cfg.target.units = self.var_units.get().strip() or 'all'
+        if validate:
+            try:
+                parse_index_spec(cfg.target.units)
+            except ValueError:
+                raise ValueError('单元范围请填 all（全部）、1、1,3 或 2-4。') from None
+        cfg.target.order = 'rotate' if cfg.target.rotate_minutes else 'linear'
+        cfg.target.url = cfg.target.course_page
+        cfg.target.login_timeout = 300
+        cfg.answer.mode = ANSWER_LABELS.get(self.var_answer.get(), 'off')
+        cfg.answer.submit = self.var_submit.get() and cfg.answer.mode != 'off'
+        cfg.answer.llm_api_key = self.var_api_key.get().strip()
+        cfg.answer.llm_base_url = self.var_llm_base.get().strip().rstrip('/')
+        if cfg.answer.llm_base_url.endswith('/chat/completions'):
+            cfg.answer.llm_base_url = cfg.answer.llm_base_url[:-len('/chat/completions')]
+        cfg.answer.llm_model = self.var_llm_model.get().strip()
+        if validate and cfg.answer.mode in ('llm', 'api_then_llm'):
+            try:
+                parsed = urlsplit(cfg.answer.llm_base_url)
+                if (parsed.scheme not in ('http', 'https') or not parsed.hostname
+                        or parsed.username or parsed.password or parsed.query or parsed.fragment):
+                    raise ValueError()
+            except ValueError:
+                raise ValueError('DeepSeek 接口地址请填写完整的 http(s) 基础地址。') from None
+            if not cfg.answer.llm_model:
+                raise ValueError('请填写 DeepSeek 模型名称，例如 deepseek-chat。')
+        cfg.state_dir = str(STATE_DIR)
+        cfg.log_dir = str(DATA_DIR / 'logs')
+        return cfg
+
+    def _config_vars(self):
+        return {'minutes_per_node': self.var_minutes_node, 'minutes_total': self.var_minutes_total,
+                'rotate_minutes': self.var_rotate, 'rate': self.var_rate, 'concurrency': self.var_concurrency,
+                'units': self.var_units, 'url': self.var_url,
+                'llm_base_url': self.var_llm_base, 'llm_model': self.var_llm_model}
+
+    def _load_config(self):
+        data = read_json(CONFIG_PATH, {})
+        data = data if isinstance(data, dict) else {}
+        merged = {**DEFAULTS, **data}
+        for key, var in self._config_vars().items():
+            var.set(str(merged[key]))
+        self.var_answer.set(next((label for label, mode in ANSWER_LABELS.items()
+                                  if mode == merged['answer_mode']), next(iter(ANSWER_LABELS))))
+        self.var_submit.set(bool(merged['submit']))
+        self.account.set(data.get('account', ''))
+
+    def _save_config(self):
         try:
-            os.startfile(str(DATA_DIR))  # noqa: S606
-        except Exception as exc:
-            messagebox.showinfo('数据目录', f'{DATA_DIR}\n\n打开失败：{exc}')
+            cfg = self._base_config()
+            payload = {'minutes_per_node': cfg.dwell.seconds / 60, 'minutes_total': cfg.dwell.minutes,
+                       'rotate_minutes': cfg.target.rotate_minutes, 'rate': cfg.dwell.rate,
+                       'concurrency': int(self.var_concurrency.get()), 'units': cfg.target.units,
+                       'url': self.var_url.get(), 'answer_mode': cfg.answer.mode,
+                       'submit': cfg.answer.submit, 'account': self.account.get(),
+                       'llm_base_url': cfg.answer.llm_base_url, 'llm_model': cfg.answer.llm_model}
+            atomic_write_json(CONFIG_PATH, payload)
+            self.store.concurrency = payload['concurrency']
+            self.store.save()
+            return True
+        except (OSError, ValueError) as exc:
+            self.status.set(f'设置未保存：{exc}')
+            return False
 
-    def open_log(self) -> None:
-        import os
-        log_file = DATA_DIR / 'logs' / 'unipus_guard.log'
-        if not log_file.exists():
-            messagebox.showinfo('日志', f'还没有日志：{log_file}')
+    def open_advanced(self):
+        if self._advanced is not None and self._advanced.winfo_exists():
+            self._advanced.lift()
+            return
+        win = self._advanced = tk.Toplevel(self)
+        win.title('U校园 · 高级设置')
+        win.configure(bg=CARD)
+        win.transient(self.app)
+        footer = tk.Frame(win, bg=CARD)
+        footer.pack(side='bottom', fill='x', padx=18, pady=14)
+
+        def save():
+            try:
+                self._base_config()
+            except ValueError as exc:
+                messagebox.showerror('请检查设置', str(exc), parent=win)
+                return
+            if self._save_config():
+                win.destroy()
+                self._update_controls()
+
+        ttk.Button(footer, text='保存设置', style='Accent.TButton', command=save).pack(side='right')
+        tk.Label(footer, text='设置在下次开始时生效。', bg=CARD, fg=MUTED).pack(side='left')
+        scroll_box = tk.Frame(win, bg=CARD)
+        scroll_box.pack(fill='both', expand=True, padx=18, pady=(16, 0))
+        canvas = tk.Canvas(scroll_box, bg=CARD, highlightthickness=0, width=610, height=590)
+        scroll = ttk.Scrollbar(scroll_box, orient='vertical', command=canvas.yview)
+        scroll.pack(side='right', fill='y')
+        canvas.pack(side='left', fill='both', expand=True)
+        canvas.configure(yscrollcommand=scroll.set)
+        body = tk.Frame(canvas, bg=CARD)
+        body_id = canvas.create_window((0, 0), window=body, anchor='nw')
+        body.bind('<Configure>', lambda _: canvas.configure(scrollregion=canvas.bbox('all')))
+        canvas.bind('<Configure>', lambda event: canvas.itemconfigure(body_id, width=event.width))
+        win.bind('<MouseWheel>', lambda event: canvas.yview_scroll(-int(event.delta / 120), 'units'))
+        rows = [('每节停留', self.var_minutes_node, '分钟；完成后可提前进入下一节'),
+                ('切换单元间隔', self.var_rotate, '分钟；0 表示按顺序学习'),
+                ('视频倍速', self.var_rate, '默认 1 倍'),
+                ('单元范围', self.var_units, 'all = 全部；示例：1 / 1,3 / 2-4'),
+                ('同时运行账号数', self.var_concurrency, '默认 2；其余账号依次排队')]
+        for i, (label, var, hint) in enumerate(rows):
+            self._label(body, label).grid(row=i+7, column=0, sticky='w', pady=7, padx=(0, 14))
+            ttk.Entry(body, textvariable=var, width=10).grid(row=i+7, column=1, sticky='w')
+            tk.Label(body, text=hint, bg=CARD, fg=MUTED).grid(row=i+7, column=2, sticky='w', padx=10)
+        self._label(body, '答题方式').grid(row=0, column=0, sticky='w', pady=7)
+        ttk.Combobox(body, textvariable=self.var_answer, values=list(ANSWER_LABELS),
+                     state='readonly', width=26).grid(row=0, column=1, columnspan=2, sticky='w')
+        ttk.Checkbutton(body, text='自动提交答案（正式提交）', variable=self.var_submit).grid(
+            row=4, column=1, columnspan=2, sticky='w', pady=8)
+        ttk.Separator(body).grid(row=6, column=0, columnspan=3, sticky='ew', pady=10)
+        self._label(body, 'DeepSeek API Key').grid(row=1, column=0, sticky='w', padx=(0, 14), pady=6)
+        self.api_key_entry = ttk.Entry(body, textvariable=self.var_api_key, show='●', width=36)
+        self.api_key_entry.grid(row=1, column=1, columnspan=2, sticky='ew')
+        self._label(body, '接口地址').grid(row=2, column=0, sticky='w', pady=6)
+        ttk.Entry(body, textvariable=self.var_llm_base, width=36).grid(row=2, column=1, columnspan=2, sticky='ew')
+        self._label(body, '模型').grid(row=3, column=0, sticky='w', pady=6)
+        ttk.Entry(body, textvariable=self.var_llm_model, width=24).grid(row=3, column=1, columnspan=2, sticky='w')
+        tk.Label(body, text='选择 DeepSeek 答题方式并填写 Key 即可；地址与模型已预填。\n'
+                           'Key 仅在本次打开期间使用，关闭程序后需重新填写。',
+                 bg=CARD, fg=MUTED, justify='left').grid(row=5, column=0, columnspan=3, sticky='w', pady=(8, 2))
+        place_in_work_area(self, win)
+
+    def open_accounts(self):
+        if self._accounts_window is not None and self._accounts_window.winfo_exists():
+            self._accounts_window.lift()
+            return
+        win = self._accounts_window = tk.Toplevel(self)
+        win.title('U校园 · 账号管理')
+        win.configure(bg=CARD)
+        win.transient(self.app)
+        tk.Label(win, text='每个账号分别登录、选择课程；登录数据互相独立。', bg=CARD,
+                 fg=MUTED).pack(anchor='w', padx=16, pady=(14, 8))
+        footer = tk.Frame(win, bg=CARD)
+        footer.pack(side='bottom', fill='x', padx=16, pady=12)
+        ttk.Button(footer, text='开始全部已配置账号', command=self.start_all).pack(side='left')
+        ttk.Button(footer, text='全部停止', command=self.stop_all).pack(side='left', padx=6)
+        ttk.Button(footer, text='关闭', command=win.destroy).pack(side='right')
+        actions = tk.Frame(win, bg=CARD)
+        actions.pack(side='bottom', fill='x', padx=16, pady=(8, 0))
+        for label, command in [('添加账号', self.add_account), ('登录 / 刷新课程', self.login),
+                               ('课程与单元…', self.edit_account), ('开始', self.start),
+                               ('停止', self.stop), ('删除', self.remove_account)]:
+            ttk.Button(actions, text=label, command=command).pack(side='left', padx=(0, 5))
+        self.accounts_tree = ttk.Treeview(win, columns=('name', 'status', 'course'), show='headings', height=7)
+        for key, title, width in [('name', '账号', 100), ('status', '状态', 100), ('course', '课程', 300)]:
+            self.accounts_tree.heading(key, text=title)
+            self.accounts_tree.column(key, width=width)
+        self.accounts_tree.pack(fill='both', expand=True, padx=16)
+
+        def selected(event):
+            items = self.accounts_tree.selection()
+            if items:
+                name = self.accounts_tree.item(items[0], 'values')[0]
+                if self.account.get() != name:
+                    self.account.set(name)
+                    self.change_account()
+
+        self.accounts_tree.bind('<<TreeviewSelect>>', selected)
+        self._refresh_manager()
+        place_in_work_area(self, win)
+
+    def _refresh_manager(self):
+        if self._accounts_window is None or not self._accounts_window.winfo_exists():
+            return
+        tree = self.accounts_tree
+        existing = set(tree.get_children())
+        for account in self.store.accounts:
+            key = account.slug
+            job = self.runner.jobs.get(account.name)
+            status = STATE_TEXT[job.status] if job else self._login_state(account.name)[1].split(' · ')[0]
+            values = (account.name, status, self.selected_course(account.name).get('title') or '尚未选择')
+            if key in existing:
+                if tuple(tree.item(key, 'values')) != values:
+                    tree.item(key, values=values)
+                existing.remove(key)
+            else:
+                tree.insert('', 'end', iid=key, values=values)
+            if account.name == self.account.get() and tree.selection() != (key,):
+                tree.selection_set(key)
+        for key in existing:
+            tree.delete(key)
+
+    def add_account(self):
+        name = simpledialog.askstring('添加账号', '为账号取一个容易识别的名称（例如：备用账号）：', parent=self)
+        if not name or not name.strip():
             return
         try:
-            os.startfile(str(log_file))  # noqa: S606
-        except Exception:
-            self.open_data_dir()
+            self.store.add(name.strip())
+        except (ValueError, OSError) as exc:
+            messagebox.showerror('无法添加', str(exc), parent=self)
+            return
+        self.account.set(name.strip())
+        self._refresh_accounts()
 
-    # ------------------------------------------------------------------ 事件
-    def _drain_events(self) -> None:
-        try:
-            while True:
-                kind, payload = self.events.get_nowait()
-                if kind == 'event':
-                    self._on_event(*payload)
-                elif kind == 'login_result':
-                    name, ok, text = payload
-                    if name in self.cards:
-                        self.cards[name].set('就绪' if ok else '未登录',
-                                             text if ok else f'{text}，再点一次「登录」')
-                    self.var_status.set(f'「{name}」：{text}')
-                    self._append(f'[{name}] {text}')
-                elif kind == 'job_error':
-                    name, text = payload
-                    self._append(f'[{name}] 出错：{text}')
-                elif kind == 'job_done':
-                    name, status = payload
-                    job = self.jobs.get(name) or {}
-                    detail = job.get('detail') or ('已完成' if status == '已完成' else status)
-                    if name in self.cards:
-                        self.cards[name].set(status, detail)
-                    self._append(f'[{name}] {status}')
-                    self._update_buttons()
-        except queue.Empty:
-            pass
-        self.after(300, self._drain_events)
+    def edit_account(self):
+        if self.runner.active(self.account.get()):
+            self.status.set('请先停止这个账号，再修改课程与单元。')
+            return
+        account = self.store.get(self.account.get())
+        if account is None:
+            return
+        previous = getattr(self, '_account_settings', None)
+        if previous is not None and previous.winfo_exists():
+            previous.lift()
+            return
+        win = self._account_settings = tk.Toplevel(self)
+        win.title(f'U校园 · {account.name}的课程与单元')
+        win.configure(bg=CARD)
+        win.transient(self.app)
+        rows = self._course_rows(account.name)
+        selected = self.selected_course(account.name)
+        self._label(win, '学习课程').pack(anchor='w', padx=18, pady=(16, 4))
+        picker = ttk.Combobox(win, values=[r['title'] for r in rows], state='readonly', width=42)
+        picker.pack(fill='x', padx=18)
+        if selected in rows:
+            picker.current(rows.index(selected))
+        hint = '在这里选择已读取的课程；需要新课程时回主页面刷新。' if rows else '请先在主页面登录读取课程，或粘贴课程链接。'
+        tk.Label(win, text=hint, bg=CARD, fg=MUTED).pack(anchor='w', padx=18, pady=(4, 12))
+        self._label(win, '这个账号的单元范围').pack(anchor='w', padx=18)
+        units = tk.StringVar(value=account.units)
+        ttk.Entry(win, textvariable=units).pack(fill='x', padx=18, pady=5)
+        tk.Label(win, text='留空使用公共设置；all = 全部；示例：1 / 1,3 / 2-4。',
+                 bg=CARD, fg=MUTED).pack(anchor='w', padx=18)
 
-    def _on_event(self, name: str, payload: dict) -> None:
-        event = payload.get('event')
-        card = self.cards.get(name)
-        job = self.jobs.get(name)
-        if event == 'state':
-            state = payload.get('state')
-            if state == 'running' and card:
-                card.set('运行中', '运行中…')
-            elif state == 'loading_course' and card:
-                card.set('运行中', '加载课程…')
-        elif event == 'outline':
-            if card:
-                card.set('运行中', str(payload.get('note', ''))[:60])
-        elif event == 'node_start':
-            title = str(payload.get('title', ''))
-            index = payload.get('index')
-            total = payload.get('total')
-            if card:
-                card.set('运行中', f'{title}（{index}/{total}）')
-            if job is not None:
-                job['detail'] = f'{title}（{index}/{total}）'
-            self._append(f'[{name}] ▶ {title}')
-        elif event == 'dwell':
-            remain = payload.get('remaining')
-            media = payload.get('media') or {}
-            if card:
-                base_text = job.get('detail', '') if job else ''
-                short = base_text.split('（')[0][:28]
-                card.set('运行中', f'{short} · 本节剩 {remain}s'
-                                   + (f' · 视频 {media.get("playing")}/{media.get("total")}' if media.get('total') else ''))
-        elif event == 'answer':
-            self._append(f"[{name}] 答题：{payload.get('kind')} 填 "
-                         f"{payload.get('filled')}/{payload.get('expected')}")
-        elif event == 'node_done':
-            self._append(f"[{name}] ✔ {payload.get('title')}（{payload.get('seconds')}s）")
-        elif event == 'results':
-            if card:
-                card.set('已完成', f"{payload.get('attempted')} 个节点，完成 {payload.get('done')} 个")
-        elif event == 'error':
-            self._append(f"[{name}] 错误：{payload.get('message')}")
+        def save():
+            if self.runner.active(account.name):
+                messagebox.showinfo('请先停止', '这个账号正在登录或运行，请停止后再修改。', parent=win)
+                return
+            old_units = account.units
+            try:
+                parse_index_spec(units.get().strip() or 'all')
+                account.units = units.get().strip()
+                self.store.save()
+            except (ValueError, OSError) as exc:
+                account.units = old_units
+                messagebox.showerror('无法保存', str(exc), parent=win)
+                return
+            if picker.current() >= 0:
+                self._data(account.name)['selected'] = rows[picker.current()]
+                self._save_course(account.name)
+            win.destroy()
+            self.change_account()
 
-    def _append(self, text: str) -> None:
-        self.log.configure(state='normal')
-        self.log.insert('end', time.strftime('%H:%M:%S ') + text + '\n')
-        self.log.see('end')
-        self.log.configure(state='disabled')
+        ttk.Button(win, text='保存', style='Accent.TButton', command=save).pack(anchor='e', padx=18, pady=16)
+        place_in_work_area(self, win)
+
+    def remove_account(self):
+        name = self.account.get()
+        if self.runner.active(name):
+            messagebox.showinfo('暂时无法删除', '请先停止这个账号。', parent=self)
+            return
+        if len(self.store.accounts) <= 1:
+            messagebox.showinfo('保留一个账号', '请至少保留一个账号；需要换号时可添加新账号。', parent=self)
+            return
+        if messagebox.askyesno('删除账号', f'从列表中删除“{name}”？已保存的数据目录会保留。', parent=self):
+            self.store.remove(name)
+            self.course_data.pop(name, None)
+            self._verified.discard(name)
+            self._refresh_accounts()
+
+    def toggle_details(self):
+        if self.details.winfo_manager():
+            self.details.pack_forget()
+            self.details_button.configure(text='运行详情 ▸')
+        else:
+            self.details.pack(fill='both', expand=True, pady=(4, 0))
+            self.details_button.configure(text='运行详情 ▾')
+
+    def _append(self, text):
+        from unipus_guard.logging_setup import redact
+        self.output.configure(state='normal')
+        self.output.insert('end', time.strftime('%H:%M:%S ') + redact(text) + '\n')
+        if int(self.output.index('end-1c').split('.')[0]) > 500:
+            self.output.delete('1.0', '100.0')
+        self.output.see('end')
+        self.output.configure(state='disabled')
+
+    def poll(self):
+        if self._closed:
+            return
+        for event in self.runner.poll():
+            self.on_event(event)
+        self._update_controls()
+        self._poll_id = self.app.after(200, self.poll)
+
+    def on_event(self, event):
+        name = event['account']
+        selected = name == self.account.get()
+        job = self.runner.jobs.get(name)
+        kind = event.get('event')
+        text = ''
+        if kind == 'finished':
+            status = event['status']
+            if status == 'ready':
+                self._verified.add(name)
+                data = event.get('result') or {}
+                if data.get('url'):
+                    self._data(name)['manual'] = self._data(name)['selected'] = {
+                        'url': data['url'], 'book': '', 'title': data.get('title') or '浏览器中选择的课程'}
+                self.set_courses(name, data.get('courses', []))
+                text = ('已登录，课程列表已更新。请选择课程后点击“开始学习”。' if data.get('courses') else
+                        '已登录，但未读取到课程列表。请刷新课程，或粘贴课程链接。')
+            elif status == 'error':
+                text = str(event.get('error') or '本次运行失败，请重新登录或刷新课程后重试。')
+            elif status == 'stopped':
+                text = '已停止；需要继续时可再次点击“开始学习”。'
+            else:
+                result = event.get('result') or {}
+                text = f'本次学习已结束 · 处理 {result.get("attempted", 0)} 个任务点。'
+            self._append(f'[{name}] {text}')
+        elif kind == 'state':
+            text = {'waiting_login': '请在浏览器中完成登录，登录后自动读取课程。',
+                    'reading_courses': '已进入“我的课程”，正在读取列表…',
+                    'loading_course': '正在打开所选课程…', 'planning': '正在读取课程目录…',
+                    'running': '开始学习，当前章节和进度将显示在这里。',
+                    'error': str(event.get('error') or '运行失败，请重试。')}.get(event.get('state'), '')
+            if event.get('state') == 'error':
+                self._append(f'[{name}] {text}')
+        elif kind == 'node_start':
+            text = f'{event.get("title", "")}（{event.get("index")}/{event.get("total")}）'
+            if job:
+                job.detail = text
+            self._append(f'[{name}] {text}')
+        elif kind == 'dwell':
+            base = job.detail.split(' · 本节剩余')[0] if job else '学习中'
+            try:
+                seconds = max(0, int(float(event.get('remaining') or 0)))
+                text = f'{base} · 本节剩余 {seconds // 60} 分 {seconds % 60} 秒'
+            except (ValueError, TypeError):
+                text = base
+        elif kind == 'answer_summary':
+            notes = '；'.join(str(note) for note in event.get('notes', []))
+            text = f'本页填写 {event.get("filled", 0)} 道题 · ' + ('已提交' if event.get('submitted') else '未提交')
+            self._append(f'[{name}] {text}' + (f'；{notes}' if notes else ''))
+            if notes and selected and not self.details.winfo_manager():
+                self.toggle_details()
+        elif kind in ('node_done', 'answer'):
+            self._append(f'[{name}] ' + (f'已处理：{event.get("title", "")}' if kind == 'node_done'
+                                        else f'本页填写 {event.get("filled", 0)} 道题'))
+        if text:
+            if job and kind != 'dwell':
+                job.detail = text
+            if selected:
+                self.status.set(f'「{name}」：{text}')
+
+    def open_data_dir(self):
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(DATA_DIR))
+
+    def open_log(self):
+        account = self.store.get(self.account.get())
+        if account:
+            directory = paths_for(account, STATE_DIR).logs
+            directory.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(directory))
+
+    def shutdown(self):
+        self.runner.stop_all()
+        self.runner.poll()
+        if self.runner.busy:
+            return False
+        self._closed = True
+        if self._poll_id:
+            self.app.after_cancel(self._poll_id)
+            self._poll_id = None
+        return True

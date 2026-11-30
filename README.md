@@ -10,7 +10,7 @@
 ![Local only](https://img.shields.io/badge/数据-仅存本机-16a34a)
 [![License: MIT](https://img.shields.io/badge/License-MIT-0b7a75)](LICENSE)
 
-[⬇️ 下载通用版](https://github.com/Xiaotian69/CampusSign/releases/download/v1.2.0/CxSign-v1.2.0-Generic.zip) · [使用教程](docs/USER_GUIDE.md) · [隐私说明](docs/PRIVACY.md) · [常见问题](#常见问题) · [English](#english-summary)
+[⬇️ 下载通用版](https://github.com/Xiaotian69/CampusSign/releases/download/v1.2.1/CxSign-v1.2.1-Generic.zip) · [使用教程](docs/USER_GUIDE.md) · [隐私说明](docs/PRIVACY.md) · [常见问题](#常见问题) · [English](#english-summary)
 
 </div>
 
@@ -21,6 +21,8 @@
 CxSign 是一个 Windows 图形界面工具，核心功能是**学习通位置签到**。不需要命令行，也不需要手动查经纬度：添加账号，刷新课程，选择地点，点击「查询并签到」，结果按账号逐行列出。适用于任何学校，山西财经大学同学可以使用内置地点的 [SCUFE Edition](#高校预设--scufe-edition)。
 
 v1.2.0 新增可选的 **[课程学习](#课程学习可选v120-新增)**：在官方浏览器扫码登录后选择课程，自动播放和翻页处理章节任务。它与签到相互独立，答题和提交相关选项默认关闭。
+
+**v1.2.1 更新**：[U校园学习](#u校园学习v121)采用“登录 → 选择课程 → 开始”三步流程，高级设置可直接填写 DeepSeek API Key。修复未答完弹窗卡住、填空识别及提交结果误判，课程学习新增自动续跑。[完整更新说明](RELEASE_NOTES_v1.2.1.md)。
 
 > **签到的使用方式**：每次签到都需要你**手动点击按钮**触发，程序只对当时「进行中」的位置签到执行一次。它**不会**在后台定时运行、无人值守监听或自动抢签到，也**不会**绕过学习通的任何验证。
 
@@ -50,18 +52,19 @@ v1.2.0 新增可选的 **[课程学习](#课程学习可选v120-新增)**：在�
 | 🏫 **通用高校适配** | Generic Edition 不带任何学校预设，任何学校都可以建立自己的地点库；支持手机号登录，学号登录时填写学校 ID |
 | 🔍 **仅查询** | 只读取活动和状态，不提交签到，适合先确认课程和地点是否正确 |
 | 🎬 **课程学习（可选）** | 官方浏览器扫码登录 → 读取课程列表 → 自动播放视频 / 音频 / PPT / 阅读并翻页；倍速、定时、并行可在高级设置中调整，详见[下文](#课程学习可选v120-新增) |
+| 📖 **U校园学习** | 登录 → 选择课程 → 设置时长并开始；支持多账号、DeepSeek 配置与断点，见[说明](docs/UNIPUS.md) |
 | 🔒 **本地数据** | 账号、地点和偏好只写入程序目录下的本地文件；没有开发者服务器、遥测或广告 |
 
 > 签到只支持位置签到。普通签到、拍照、签到码、二维码、人脸等类型会在结果中提示「暂不支持此签到类型」。
 
 ## 下载与安装
 
-前往 [GitHub Releases](https://github.com/Xiaotian69/CampusSign/releases/latest) 下载最新版（当前 v1.2.0，Windows x64）：
+前往 [GitHub Releases](https://github.com/Xiaotian69/CampusSign/releases/latest) 下载最新版（当前 v1.2.1，Windows x64）：
 
 | 版本 | 适合谁 | 下载 |
 | --- | --- | --- |
-| **Generic Edition（通用版，推荐）** | 所有学校。初始地点库为空，自行添加本校地点 | [CxSign-v1.2.0-Generic.zip](https://github.com/Xiaotian69/CampusSign/releases/download/v1.2.0/CxSign-v1.2.0-Generic.zip) |
-| SCUFE Edition（山西财经大学版） | 山西财经大学同学。额外内置山财地点与学习资料入口 | [CxSign-v1.2.0-SCUFE.zip](https://github.com/Xiaotian69/CampusSign/releases/download/v1.2.0/CxSign-v1.2.0-SCUFE.zip) |
+| **Generic Edition（通用版，推荐）** | 所有学校。初始地点库为空，自行添加本校地点 | [CxSign-v1.2.1-Generic.zip](https://github.com/Xiaotian69/CampusSign/releases/download/v1.2.1/CxSign-v1.2.1-Generic.zip) |
+| SCUFE Edition（山西财经大学版） | 山西财经大学同学。额外内置山财地点与学习资料入口 | [CxSign-v1.2.1-SCUFE.zip](https://github.com/Xiaotian69/CampusSign/releases/download/v1.2.1/CxSign-v1.2.1-SCUFE.zip) |
 
 1. 下载 zip 并解压到一个独立文件夹；
 2. 双击 `CxSign.exe`；
@@ -69,7 +72,7 @@ v1.2.0 新增可选的 **[课程学习](#课程学习可选v120-新增)**：在�
 
 两个版本共用同一套签到核心，SCUFE Edition 同样可以添加任何其他地点。
 
-**从旧版本升级**：把新版解压到新文件夹，再把旧目录里的 `user.json`、`locations.local.json`、`ui.local.json`（有哪个复制哪个）复制到新版 `CxSign.exe` 所在目录，即可保留账号、地点和偏好。
+**从旧版本升级**：把新版解压到新文件夹，再把旧目录里的 `user.json`、`locations.local.json`、`ui.local.json`（有哪个复制哪个）复制到新版 `CxSign.exe` 所在目录，即可保留账号、地点和偏好。使用课程学习或 U校园时，还应复制 `course-data/` 和整个 `unipus-data/` 目录，以保留登录数据、课程选择和进度。
 
 ## 快速上手
 
@@ -109,6 +112,20 @@ v1.2.0 新增可选的 **[课程学习](#课程学习可选v120-新增)**：在�
 - 自动化学习可能违反学校或平台规定，请自行确认后再使用。
 
 完整说明见 [docs/COURSE_LEARNING.md](docs/COURSE_LEARNING.md)。
+
+## U校园学习（v1.2.1）
+
+![U校园学习三步流程](screenshots/unipus_generic.png)
+
+1. 打开左侧 **U校园学习**，点 **登录 U校园**，在官方浏览器中完成登录。
+2. 从“我的课程”列表选择一门；读不到时可刷新或粘贴课程内容页链接。
+3. 设置本次学习分钟数，点 **开始学习**；章节与剩余时间直接显示，点 **停止** 结束。
+
+DeepSeek 在 **高级设置…最上方**：选择 DeepSeek 答题方式，粘贴 **API Key**，接口地址和模型已预填。Key 仅在本次打开期间使用，不写入设置文件。新配置默认不答题、不自动提交，旧版设置继续沿用。
+
+**账号管理…** 提供独立账号登录、课程与单元设置、批量开始和全部停止。填写不完整时不提交，截图中的“未答完”告知可以正常关闭；启用自动提交后，只有本次新成功提示或成绩才算提交成功。
+
+U校园使用本机 Chrome、Edge 或已安装的 Playwright Chromium。完整操作、DeepSeek 设置截图与运行说明见 [docs/UNIPUS.md](docs/UNIPUS.md)。
 
 ## 两种位置模式怎么选
 
@@ -270,6 +287,7 @@ CxSign 的签到实现参考了社区公开的学习通接口调用经验，当�
 - Places can be added by pasting a Baidu Maps URL (offline conversion, no registration), by keyword search with your own Baidu AK, by pasting coordinates (BD-09 / GCJ-02 / WGS-84), or by JSON import.
 - **Generic Edition** works for any school. **SCUFE Edition** adds presets for Shanxi University of Finance and Economics.
 - Accounts and settings stay in local files next to the app; there is no developer server or telemetry.
+- **Ucampus learning (v1.2.1)**: sign in, choose a course, then start. DeepSeek API key, endpoint and model are available in Advanced Settings. Keys stay in memory; incomplete answers are not submitted.
 - **Optional course learning (v1.2.0)**: log in through the official site in a browser window, pick courses, and let it play and page through chapter tasks. Quiz answering, AI discussion and auto-submit are off by default. The course engine is adapted from Mortal004/Xuexitong_shuake under a **non-commercial** license.
 
 Download from [Releases](https://github.com/Xiaotian69/CampusSign/releases/latest). Own code under [MIT](LICENSE); `third_party/course_engine/` keeps its non-commercial license. Not affiliated with Chaoxing, any university or Baidu.
