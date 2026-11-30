@@ -2,11 +2,14 @@
 
 可选浏览器依赖仅在工作进程内加载；不常用的设置收在“高级设置”弹窗中。
 """
+from dataclasses import dataclass
+from datetime import datetime
 import queue
+from time import monotonic
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
-from course_runner import CourseRunner, DEFAULTS
+from course_runner import CourseRunner, DEFAULTS, parse_time
 from paths import data_root
 from window_utils import place_in_work_area
 
@@ -25,6 +28,15 @@ OPTIONS = {
 }
 STORED = ('login_mode', 'browser', 'driver_path', 'task_type', 'choice', 'after_finish_question',
           'discussion_choice', 'homework', 'speed', 'ai_model', 'start_at', 'end_at', 'parallel')
+AUTO_RETRY_SECONDS = 5
+
+
+@dataclass
+class AutoCourseRun:
+    settings: dict
+    account: dict
+    end_at: datetime | None
+    retry_at: float | None = None
 
 
 def label_of(key, value):
@@ -46,6 +58,7 @@ class CoursePage(tk.Frame):
         self.keep_awake = tk.BooleanVar(value=bool(self.preferences.get('lock_screen', False)))
         self._advanced = None
         self._poll_id = None
+        self._auto_run = None
 
         tk.Label(self, text='课程学习', bg='white', font=('Microsoft YaHei UI', 20, 'bold')).pack(anchor='w')
         tk.Label(self, text='在官方浏览器中登录后选择课程 · 位置签到仍在“签到”页面操作',
@@ -87,6 +100,8 @@ class CoursePage(tk.Frame):
         tk.Label(step3, text='③ 运行', bg='white', font=('Microsoft YaHei UI', 11, 'bold')).pack(side='left')
         self.start_button = ttk.Button(step3, text='开始', style='Accent.TButton', command=self.start)
         self.start_button.pack(side='left', padx=(12, 6))
+        self.auto_run_button = ttk.Button(step3, text='自动续跑', command=lambda: self.start(auto=True))
+        self.auto_run_button.pack(side='left', padx=(0, 6))
         self.stop_button = ttk.Button(step3, text='停止', command=self.stop)
         self.stop_button.pack(side='left')
         self.details_button = ttk.Button(step3, text='运行详情 ▸', command=self.toggle_details)
@@ -133,13 +148,16 @@ class CoursePage(tk.Frame):
 
     def _update_controls(self):
         state = self.runner.state
-        parallel = self.vars['parallel'].get() != '1'
+        auto_run = self._auto_run
+        parallel = (auto_run.settings['parallel'] if auto_run else self.vars['parallel'].get()) != '1'
         busy = self.runner.running
         self.login_button.configure(state='disabled' if busy or parallel else 'normal')
         self.refresh_button.configure(state='normal' if state == 'ready' else 'disabled')
-        can_start = (state == 'ready') or (parallel and not busy)
+        can_start = auto_run is None and (state == 'ready' or (parallel and not busy))
         self.start_button.configure(state='normal' if can_start else 'disabled')
-        self.stop_button.configure(state='normal' if busy else 'disabled')
+        self.auto_run_button.configure(text='自动续跑中' if auto_run else '自动续跑',
+                                       state='normal' if can_start else 'disabled')
+        self.stop_button.configure(state='normal' if busy or auto_run else 'disabled')
 
     def toggle_details(self, show=None):
         show = not self.details.winfo_ismapped() if show is None else show
@@ -209,7 +227,11 @@ class CoursePage(tk.Frame):
             self.status.set('未同意用户须知，未打开浏览器')
             return
         try:
-            self.runner.login(self.selected_account(), self.settings())
+            auto_run = self._auto_run
+            if auto_run:
+                self.runner.login(auto_run.account, auto_run.settings)
+            else:
+                self.runner.login(self.selected_account(), self.settings())
         except ValueError as exc:
             messagebox.showerror('无法登录', str(exc), parent=self)
             return
@@ -223,23 +245,68 @@ class CoursePage(tk.Frame):
         except ValueError as exc:
             messagebox.showerror('无法刷新', str(exc), parent=self)
 
-    def start(self):
+    def start(self, auto=False):
+        if self._auto_run is not None:
+            return
         if not self.app._ensure_disclaimer('同意并继续'):
             self.status.set('未同意用户须知，未开始')
             return
         cfg = self.settings()
+        account = dict(self.selected_account())
         try:
-            if str(cfg['parallel']) != '1':
-                self.runner.start(self.selected_account(), cfg)
-            else:
-                self.runner.run_courses(cfg)
+            self._start_round(cfg, account)
         except ValueError as exc:
             messagebox.showerror('无法开始', str(exc), parent=self)
             return
+        if auto:
+            self._auto_run = AutoCourseRun(cfg, account, parse_time(cfg['end_at']))
+            self.log(f'自动续跑已开启 · 每轮间隔 {AUTO_RETRY_SECONDS} 秒')
         self.save(quiet=True)
         self._update_controls()
 
+    def _start_round(self, cfg, account):
+        if cfg['parallel'] == '1':
+            self.runner.run_courses(cfg)
+        else:
+            self.runner.start(account, cfg)
+
+    def _can_retry(self, auto_run):
+        if auto_run.settings['parallel'] == '1':
+            return self.runner.state == 'ready' and self.runner.session is not None
+        return self.runner.state == 'idle' and not self.runner.running
+
+    def _retry_round_if_ready(self):
+        auto_run = self._auto_run
+        if auto_run is None:
+            return
+        if auto_run.end_at and datetime.now() >= auto_run.end_at:
+            self.stop()
+            message = '已到定时结束时间，自动续跑已停止'
+            self.status.set(message)
+            self.log(message)
+            return
+        if not self._can_retry(auto_run):
+            auto_run.retry_at = None
+            return
+        now = monotonic()
+        if auto_run.retry_at is None:
+            auto_run.retry_at = now + AUTO_RETRY_SECONDS
+            return
+        if now < auto_run.retry_at:
+            return
+        auto_run.retry_at = None
+        try:
+            self._start_round(auto_run.settings, auto_run.account)
+        except ValueError as exc:
+            if self._can_retry(auto_run):
+                self._auto_run = None
+                message = f'自动续跑已停止 · {exc}'
+                self.status.set(message)
+                self.log(message)
+                self.toggle_details(True)
+
     def stop(self):
+        self._auto_run = None
         self.runner.stop()
         self._update_controls()
 
@@ -263,6 +330,7 @@ class CoursePage(tk.Frame):
                     self.log(payload)
         except queue.Empty:
             pass
+        self._retry_round_if_ready()
         self._update_controls()
         self._poll_id = self.app.after(150, self.poll)
 
