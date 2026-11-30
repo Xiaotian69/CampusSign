@@ -45,6 +45,7 @@ class CourseWorkerTests(unittest.TestCase):
         from third_party.course_engine import adapter, navigation
         from unittest.mock import Mock
         driver = Mock()
+        driver.current_url = 'https://i.chaoxing.com/'
         with patch.object(adapter, "create_driver", return_value=driver), patch.object(adapter, "login"), patch.object(navigation, "choice_course", side_effect=RuntimeError("navigation failed")):
             with self.assertRaises(RuntimeError): adapter.run(worker.validate_config(self.config()))
         driver.quit.assert_called_once()
@@ -118,6 +119,22 @@ class CourseSessionTests(unittest.TestCase):
             self.assertEqual(worker.run_session({"mode": "session"}, io.StringIO(""), out), 1)
         driver.quit.assert_called_once()
         self.assertIn("超时", out.getvalue())
+
+    def test_session_redirect_to_login_requests_a_new_login(self):
+        from third_party.course_engine import adapter, navigation
+        from unittest.mock import Mock
+        driver = Mock(current_url='https://passport2.chaoxing.com/login', window_handles=['course'])
+        commands = io.StringIO(json.dumps({'cmd': 'run', 'config': {'courses': ['课程甲']}}) + '\n')
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, patch('course_worker.Path.cwd', return_value=Path(folder)), \
+                patch.object(adapter, 'create_driver', return_value=driver), patch.object(adapter, 'login'), \
+                patch.object(adapter, 'list_courses', return_value=['课程甲']), \
+                patch.object(navigation, 'choice_course', side_effect=RuntimeError('未找到课程')):
+            worker.run_session({'mode': 'session'}, commands, out)
+        events = self.events(out.getvalue())
+        self.assertTrue(any(e['event'] == 'error' and '重新登录' in e['message'] for e in events))
+        self.assertFalse(any(e['event'] == 'run_done' for e in events))
+        driver.quit.assert_called_once()
 
     def test_session_rejects_account_mode_without_password(self):
         out = io.StringIO()

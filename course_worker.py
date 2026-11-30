@@ -41,6 +41,8 @@ def describe_error(exc):
     name = type(exc).__name__
     if name == "BrowserStartError":
         return str(exc)
+    if name == "CourseLoginRequired":
+        return "学习通登录已失效，请点击“登录学习通”重新登录。"
     if isinstance(exc, TimeoutError):
         return "等待登录或官方验证超时，浏览器已关闭；请重新点击“登录学习通”。"
     if name in ("NoSuchWindowException", "InvalidSessionIdException"):
@@ -111,7 +113,8 @@ class RedactedOutput:
         self.stream = stream
         self.secrets = [str(s) for s in secrets if s]
     def add(self, secret):
-        if secret: self.secrets.append(str(secret))
+        if secret and str(secret) not in self.secrets:
+            self.secrets.append(str(secret))
     def write(self, text):
         for secret in self.secrets: text = text.replace(secret, "[已隐藏]")
         return self.stream.write(text)
