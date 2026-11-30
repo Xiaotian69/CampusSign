@@ -2,6 +2,7 @@
 import tempfile
 from pathlib import Path
 import unittest
+import subprocess
 from unittest.mock import patch
 
 import app_config
@@ -10,6 +11,13 @@ import unipus_runner
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_cookie_helper_is_available_in_source_checkout(self):
+        if not (build_release.ROOT / '.git').exists():
+            self.skipTest('源代码归档中不带 Git 元数据')
+        names = subprocess.check_output(['git','ls-files','unipus_guard/cookies.py'],
+                                        cwd=build_release.ROOT,encoding='utf-8').splitlines()
+        self.assertIn('unipus_guard/cookies.py', names)
+
     def test_builder_uses_application_version(self):
         self.assertEqual(build_release.VERSION, app_config.APP_VERSION)
 
