@@ -81,6 +81,7 @@ class TargetConfig:
     order: str = "linear"  # linear 顺序跑 | rotate 轮转（每单元待一会儿就换）
     rotate_minutes: float = 25.0  # rotate 模式下单个单元最多待多久（0 = 关闭）
     only_required: bool = False  # 桌面默认开启；CLI 可用 --only-required 开启。
+    time_only: bool = False  # 按时长运行，忽略答题完成状态和完成断点。
 
     def validate(self) -> list[str]:
         errs: list[str] = []
@@ -97,6 +98,8 @@ class TargetConfig:
             errs.append("target.max_nodes 不能为负")
         if not isinstance(self.only_required, bool):
             errs.append('target.only_required 必须是 true 或 false')
+        if not isinstance(self.time_only, bool):
+            errs.append('target.time_only 必须是 true 或 false')
         if self.order not in ("linear", "rotate"):
             errs.append("target.order 只能是 linear / rotate")
         if self.rotate_minutes < 0:

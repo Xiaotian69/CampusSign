@@ -106,6 +106,7 @@ def _add_target_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--start", default="", help="从第几个节点开始：序号或标题子串")
     p.add_argument("--only-unfinished", action="store_true")
     p.add_argument('--only-required', action='store_true', help='只学习官网标记必修的具体内容；无法读取标记时停止')
+    p.add_argument('--time-only', action='store_true', help='只学时长，不答题不提交；已完成内容继续停留，到达总时长才结束')
     p.add_argument("--max-nodes", type=int, default=0)
     p.add_argument("--no-wait-login", action="store_true", help="不等登录（已经登录过时用）")
     p.add_argument("--order", choices=("linear", "rotate"), default="linear",
@@ -158,6 +159,8 @@ def build_config(args: argparse.Namespace) -> AppConfig:
         base.target.only_unfinished = True
     if getattr(args, 'only_required', False):
         base.target.only_required = True
+    if getattr(args, 'time_only', False):
+        base.target.time_only = True
     if getattr(args, "max_nodes", 0):
         base.target.max_nodes = args.max_nodes
     if getattr(args, "no_wait_login", False):
@@ -208,6 +211,10 @@ def build_config(args: argparse.Namespace) -> AppConfig:
     base.state_dir = getattr(args, "state_dir", "") or _default_dir("state", base.state_dir)
     if getattr(args, "debug", False):
         base.debug = True
+    if base.target.time_only:
+        base.answer.mode = 'off'
+        base.answer.submit = False
+        base.dwell.advance_when_done = False
     return base
 
 

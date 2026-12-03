@@ -233,6 +233,21 @@ class RequiredBrowserTests(unittest.TestCase):
         runner._run_nodes(self.page,Navigator(self.page),Mock(sweep=Mock(return_value=0)),Mock(),plan,set())
         self.assertEqual(self.page.evaluate('window.visits'),['practice','cloze','other-practice'])
 
+    def test_time_only_revisits_completed_required_content(self):
+        import time
+        from unipus_guard.runner import Runner
+        self.page.evaluate('window.menu.state.unitProgressData[0].leafs.cloze.state.pass=1')
+        cfg=self.cfg;cfg.target.only_required=True;cfg.target.time_only=True
+        cfg.target.only_unfinished=True;cfg.target.units='1';cfg.target.max_nodes=3
+        cfg.state_dir=str(Path(self.tmp.name)/'state');cfg.dwell.seconds=.1
+        cfg.answer.mode='api'
+        runner=Runner(cfg,logger=Mock());runner._deadline=time.time()+30
+        plan=build_plan(extract_required_outline(self.page),cfg.target)
+        runner._run_nodes(self.page,Navigator(self.page),Mock(sweep=Mock(return_value=0)),Mock(),plan,
+                          {node.key for node in plan.nodes})
+        self.assertEqual(self.page.evaluate('window.visits'),['practice','cloze','practice'])
+        self.assertTrue(all(result.answered==0 and not result.submitted for result in runner.results))
+
 
 class RequiredBoundaryTests(unittest.TestCase):
     def test_popup_cannot_move_player_to_optional_content(self):

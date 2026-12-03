@@ -52,6 +52,19 @@ class UnipusUiTests(unittest.TestCase):
         self.assertTrue(self.page._base_config().target.only_required)
         self.assertIn('仅学习必修',self.page.summary.cget('text'))
 
+    def test_no_answer_mode_uses_duration_goal(self):
+        cfg=self.page._base_config()
+        self.assertTrue(getattr(cfg.target,'time_only',False))
+        self.assertFalse(cfg.dwell.advance_when_done)
+
+    def test_switch_to_time_only_clears_answer_and_submit_settings(self):
+        self.page.var_answer.set(next(k for k,v in unipus_ui.ANSWER_LABELS.items() if v=='api'))
+        self.page.var_submit.set(True)
+        self.assertTrue(callable(getattr(self.page,'use_time_only',None)))
+        self.page.use_time_only()
+        self.assertEqual(self.page._base_config().answer.mode,'off')
+        self.assertFalse(self.page._base_config().answer.submit)
+
     def test_explicit_all_content_choice_is_persisted(self):
         self.assertTrue(hasattr(self.page,'var_only_required'),'需要单独保存必修范围设置')
         self.page.var_only_required.set(False)

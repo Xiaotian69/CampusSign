@@ -66,7 +66,7 @@ def build_plan(outline: Outline, cfg: TargetConfig) -> Plan:
         if node.locked:
             plan.skipped_locked += 1
             continue
-        if cfg.only_unfinished and node.done:
+        if cfg.only_unfinished and node.done and not cfg.time_only:
             plan.skipped_done += 1
             continue
         candidates.append(node)

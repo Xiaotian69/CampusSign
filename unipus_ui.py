@@ -29,7 +29,7 @@ DEFAULTS = {
     'only_required': True,
 }
 ANSWER_LABELS = {
-    '不答题（只学习）': 'off', '平台答案接口': 'api',
+    '只学时长（不答题）': 'off', '平台答案接口': 'api',
     '平台接口 + DeepSeek 兜底': 'api_then_llm', 'DeepSeek 答题': 'llm',
 }
 STATE_TEXT = {
@@ -137,6 +137,8 @@ class UnipusPage(tk.Frame):
         self.start_button.pack(side='left')
         self.stop_button = ttk.Button(row, text='停止', command=self.stop)
         self.stop_button.pack(side='left', padx=6)
+        self.time_only_button = ttk.Button(row, text='只学时长', command=self.use_time_only)
+        self.time_only_button.pack(side='left', padx=6)
         self.required_only_check = ttk.Checkbutton(step3, text='仅学习必修内容',
                                                    variable=self.var_only_required)
         self.required_only_check.pack(anchor='w', pady=(7, 0))
@@ -270,6 +272,7 @@ class UnipusPage(tk.Frame):
         self.course_list.configure(state='disabled' if busy else 'normal')
         self.duration.configure(state='disabled' if busy else 'normal')
         self.required_only_check.configure(state='disabled' if busy else 'normal')
+        self.time_only_button.configure(state='disabled' if busy else 'normal')
         self.start_button.configure(state='normal' if not busy and logged_in and self.selected_course() else 'disabled')
         self.stop_button.configure(state='normal' if busy and job.status != 'stopping' else 'disabled')
         self._refresh_summary()
@@ -435,6 +438,8 @@ class UnipusPage(tk.Frame):
         cfg.target.login_timeout = 300
         cfg.answer.mode = ANSWER_LABELS.get(self.var_answer.get(), 'off')
         cfg.answer.submit = self.var_submit.get() and cfg.answer.mode != 'off'
+        cfg.target.time_only = cfg.answer.mode == 'off'
+        cfg.dwell.advance_when_done = not cfg.target.time_only
         cfg.answer.llm_api_key = self.var_api_key.get().strip()
         cfg.answer.llm_base_url = self.var_llm_base.get().strip().rstrip('/')
         if cfg.answer.llm_base_url.endswith('/chat/completions'):
@@ -453,6 +458,12 @@ class UnipusPage(tk.Frame):
         cfg.state_dir = str(STATE_DIR)
         cfg.log_dir = str(DATA_DIR / 'logs')
         return cfg
+
+    def use_time_only(self):
+        self.var_answer.set(next(label for label, mode in ANSWER_LABELS.items() if mode == 'off'))
+        self.var_submit.set(False)
+        if self._save_config():
+            self.status.set('已切换为只学时长：不答题、不提交，已完成内容继续停留。点击“开始学习”运行。')
 
     def _config_vars(self):
         return {'minutes_per_node': self.var_minutes_node, 'minutes_total': self.var_minutes_total,

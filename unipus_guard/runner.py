@@ -12,7 +12,7 @@ import json
 import logging
 import time
 from urllib.parse import urlsplit
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -134,7 +134,8 @@ class Runner:
     def _run_nodes(self, page, nav: Navigator, popups: PopupGuard, player: PlayerGuard, plan, completed: set[str]) -> None:
         if self.timing is None:
             self.timing = StudyTiming(page, self.logger, self.bus)
-        engine = AnswerEngine(page, self.cfg.answer, self.logger, self.bus)
+        engine = (AnswerEngine(page, self.cfg.answer, self.logger, self.bus)
+                  if not self.cfg.target.time_only and self.cfg.answer.mode != 'off' else None)
         control = ControlChannel(self.state_dir, self.logger)
         control.clear()  # 上一轮遗留的指令作废
         nodes = plan.nodes
@@ -145,8 +146,10 @@ class Runner:
         rotate_seconds = max(0.0, self.cfg.target.rotate_minutes) * 60
         visited = 0
         max_nodes = self.cfg.target.max_nodes
+        round_entered = False
+        last_studied_key = None
 
-        while 0 <= index < len(nodes):
+        while nodes:
             if max_nodes and visited >= max_nodes:
                 self.logger.info("已跑满 %d 个节点，收工", max_nodes)
                 break
@@ -156,6 +159,12 @@ class Runner:
             if self._deadline is not None and time.time() >= self._deadline:
                 self.logger.info("到达总时长预算，收工")
                 break
+            if index >= len(nodes):
+                if not self.cfg.target.time_only or not round_entered or self._deadline is None:
+                    break
+                index = 0
+                round_entered = False
+                self.logger.info('必修内容已轮转一遍，继续学习至设定总时长。')
 
             node = nodes[index]
             if self.cfg.target.only_required and (node.required is not True or not node.leaf_id):
@@ -165,15 +174,25 @@ class Runner:
                 unit_started = time.time()
 
             self.bus.emit("node_start", index=index + 1, total=len(nodes), title=node.path)
-            if node.title == current and node.done and (not node.leaf_id or self.cfg.target.only_unfinished):
+            if (not self.cfg.target.time_only and node.title == current and node.done
+                    and (not node.leaf_id or self.cfg.target.only_unfinished)):
                 self.logger.info("跳过（已完成）：%s", node.path)
                 index += 1
                 continue
-            if node.key in completed and not self.cfg.target.only_unfinished:
+            if not self.cfg.target.time_only and node.key in completed and not self.cfg.target.only_unfinished:
                 self.logger.info("跳过（断点记录里已完成）：%s", node.path)
                 index += 1
                 continue
 
+            if (self.cfg.target.time_only and self.timing.required
+                    and node.key == last_studied_key):
+                # 同一课项的上一会话已正常结束，原地菜单点击不会重启官网计时。
+                self.logger.info('重新打开当前课项，等待新的官网计时会话。')
+                page.reload(wait_until='domcontentloaded', timeout=30000)
+                if not self._wait_outline(nav):
+                    if self.stop_event is not None and self.stop_event.is_set():
+                        break
+                    raise RuntimeError('重新打开课项后无法读取目录，已停止本次学习。')
             entered = node.title == current and not node.leaf_id
             if not entered:
                 entered = nav.open(node)
@@ -190,6 +209,7 @@ class Runner:
                 index += 1
                 continue
 
+            round_entered = True
             node_guard = (lambda node=node: nav.is_current_required(node)) if self.cfg.target.only_required else None
             def check_current():
                 if node_guard is not None and not node_guard():
@@ -202,7 +222,7 @@ class Runner:
                 break
             check_current()
 
-            if self.cfg.answer.mode != "off":
+            if engine is not None:
                 engine.node_guard = node_guard
                 solved = engine.solve()
                 self.logger.info(
@@ -217,9 +237,15 @@ class Runner:
                 solved = None
 
             check_current()
+            dwell_cfg = self.cfg.dwell
+            if self.cfg.target.time_only:
+                dwell_cfg = replace(dwell_cfg, advance_when_done=False)
+                # 只有一个可用课项时保持同一个官网计时会话，直到本次预算结束。
+                if len(nodes) == 1 and self._deadline is not None:
+                    dwell_cfg = replace(dwell_cfg, seconds=max(0, self._deadline - time.time()))
             dweller = Dweller(
                 page,
-                self.cfg.dwell,
+                dwell_cfg,
                 popups,
                 player,
                 self.logger,
@@ -269,6 +295,7 @@ class Runner:
             )
             if self.timing.required and not timing_flushed:
                 raise RuntimeError('未收到平台计时会话结束确认，已停止，未将该节点写入断点；请在 U校园学习记录中核对。')
+            last_studied_key = node.key
             current = nav.current_active_title()
             visited += 1
 
@@ -427,6 +454,9 @@ class Runner:
 
     def _load_checkpoint(self, plan) -> set[str]:
         self._current_plan_hash = self._plan_hash(plan)
+        if self.cfg.target.time_only:
+            self.logger.info('只学时长：保留旧断点，已完成课项仍继续学习。')
+            return set()
         if self.cfg.target.start:
             # 明确指定了起点，就不要被断点记录挡住
             self.logger.info("指定了起点，忽略断点记录")
@@ -450,6 +480,8 @@ class Runner:
         return set(keys)
 
     def _save_checkpoint(self, key: str) -> None:
+        if self.cfg.target.time_only:
+            return
         data = read_json(self.checkpoint_path, {}) or {}
         if self.timing is not None and self.timing.required:
             if data.get('timing_protocol') != 'official-sdk-stop-v1':
