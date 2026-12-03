@@ -52,11 +52,12 @@ class SolveResult:
 
 
 class AnswerEngine:
-    def __init__(self, page, cfg: AnswerConfig, logger: logging.Logger | None = None, bus: Any | None = None):
+    def __init__(self, page, cfg: AnswerConfig, logger: logging.Logger | None = None, bus: Any | None = None, node_guard=None):
         self.page = page
         self.cfg = cfg
         self.logger = logger or logging.getLogger("unipus_guard.answer")
         self.bus = bus
+        self.node_guard = node_guard
         self.filler = QuestionFiller(page, self.logger, bus)
         self.llm = LLMAnswerProvider(
             base_url=cfg.llm_base_url,
@@ -74,24 +75,30 @@ class AnswerEngine:
         if self.cfg.mode == "off":
             result.notes.append("答题模块关闭（answer.mode=off）")
             return result
-        if not self._ensure_open_id():
+        self._check_current()
+        if self.cfg.mode in ('api', 'api_then_llm') and not self._ensure_open_id():
             result.notes.append("拿不到 openId，答案接口用不了")
 
         # 进节点后常见两种挡路：单元信息弹窗（"我知道了"）和站内引导层
         dismiss_blockers(self.page, self.logger)
+        self._check_current()
         if not self._wait_question(self.cfg.question_timeout):
             result.notes.append("等不到题目区（可能不是答题页，或内容还没加载完）")
             return result
 
         for round_index in range(max(1, self.cfg.max_per_node)):
+            self._check_current()
             layout = self.filler.detect()
             if layout.kind in ("unknown", "media") or layout.answer_slots == 0:
                 if round_index == 0:
                     result.notes.append(f"当前页不是可作答页面（{layout.kind}）")
                 break
             answers, source = self._answers_for(layout)
+            self._check_current()
             if not answers:
                 result.notes.append(f"第 {round_index + 1} 题没有拿到答案")
+                if self.llm.last_error:
+                    result.notes.append(f'DeepSeek 请求失败：{self.llm.last_error}')
                 break
             if layout.answer_slots and len(answers) != layout.answer_slots:
                 result.notes.append(
@@ -105,16 +112,26 @@ class AnswerEngine:
             result.source = source
             result.rounds += 1
             result.notes.extend(report.notes)
+            if not report.ok or report.filled != layout.answer_slots:
+                result.notes.append(f'本页未填完整（{report.filled}/{layout.answer_slots}），未提交')
+                break
             if not self.cfg.submit:
                 break
+            self._check_current()
             submitted, info = self.filler.submit(allow=True)
+            self._check_current()
             result.submitted = result.submitted or submitted
             if info and info not in ("skipped",):
                 result.notes.append(f"提交：{info}")
             if not submitted or not self.filler.next_question():
                 break
             self.page.wait_for_timeout(1200)
+            self._check_current()
         return result
+
+    def _check_current(self) -> None:
+        if self.node_guard is not None and not self.node_guard():
+            raise RuntimeError('页面已离开当前必修内容，或官网必修标记已改变，已停止答题。')
 
     # ------------------------------------------------------------------ 取答案
     def _has_question(self) -> bool:
@@ -130,6 +147,7 @@ class AnswerEngine:
     def _wait_question(self, timeout: float) -> bool:
         waited = 0.0
         while waited < timeout:
+            self._check_current()
             if self._has_question():
                 return True
             self.page.wait_for_timeout(500)
@@ -142,7 +160,9 @@ class AnswerEngine:
             payload = self._fetch_api()
             values = [item.primary for item in payload.items if item.primary]
             if values:
-                return values[:count] if count else values, "api"
+                if len(values) == count or self.cfg.mode == 'api':
+                    return values, "api"
+                self.logger.info('平台答案数量与题目不符，改用 DeepSeek 兜底')
             if payload.error:
                 self.logger.info("答案接口没结果：%s", payload.error)
         if self.cfg.mode in ("llm", "api_then_llm") and self.llm.available:
@@ -158,6 +178,7 @@ class AnswerEngine:
             return AnswerPayload(error="URL 里认不出 courseInstanceId / taskId")
         last: AnswerPayload | None = None
         for attempt in range(attempts):
+            self._check_current()
             try:
                 payload = self.client.fetch_via_page(self.page, cid, tid)
             except Exception as exc:

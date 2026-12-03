@@ -24,6 +24,7 @@ class Plan:
     nodes: list[Node] = field(default_factory=list)
     skipped_locked: int = 0
     skipped_done: int = 0
+    skipped_optional: int = 0
     notes: list[str] = field(default_factory=list)
 
     def __len__(self) -> int:
@@ -37,6 +38,8 @@ class Plan:
             head += f"，跳过 {self.skipped_locked} 个锁定"
         if self.skipped_done:
             head += f"，跳过 {self.skipped_done} 个已完成"
+        if self.skipped_optional:
+            head += f'，跳过 {self.skipped_optional} 个非必修'
         return head
 
 
@@ -54,13 +57,22 @@ def build_plan(outline: Outline, cfg: TargetConfig) -> Plan:
             continue
         if sections is not None and node.section_idx not in sections:
             continue
+        if cfg.only_required and node.required is not True:
+            if node.required is False:
+                plan.skipped_optional += 1
+            else:
+                raise RuntimeError(f'无法确认“{node.path}”的官网必修标记，已停止。')
+            continue
         if node.locked:
             plan.skipped_locked += 1
             continue
-        if cfg.only_unfinished and node.done:
+        if cfg.only_unfinished and node.done and not cfg.time_only:
             plan.skipped_done += 1
             continue
         candidates.append(node)
+
+    if cfg.only_required and not candidates:
+        plan.notes.append('选定范围内没有可学习的必修内容，请核对官网标记、锁定状态和未完成筛选。')
 
     start_index = _resolve_start(candidates, cfg.start)
     if start_index:
@@ -141,6 +153,9 @@ class Navigator:
     # ---------------------------------------------------------------- 进入节点
     def open(self, node: Node, timeout: float = 30.0, fallback_hash: str | None = None) -> bool:
         """点进一个节点，并等到内容真的换了。"""
+        if node.leaf_id:
+            from .requirements import open_required_leaf
+            return open_required_leaf(self.page,node,timeout)
         before = self.content_signature()
         if not click_node(self.page, node):
             self.logger.warning("点击节点失败：%s", node.path)
@@ -250,11 +265,19 @@ class Navigator:
 
     # ---------------------------------------------------------------- 判完成
     def node_done(self, node: Node) -> bool:
+        if node.leaf_id:
+            from .requirements import leaf_state
+            return bool(leaf_state(self.page,node).get('done'))
         fresh = extract_outline(self.page)
         for item in fresh.nodes:
             if item.title == node.title and item.unit_idx == node.unit_idx:
                 return item.done
         return False
+
+    def is_current_required(self, node: Node) -> bool:
+        from .requirements import leaf_state
+        state=leaf_state(self.page,node)
+        return bool(state.get('current') and state.get('required') and state.get('allowed'))
 
     def current_active_title(self) -> str:
         return active_title(self.page)

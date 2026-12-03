@@ -148,13 +148,22 @@ class Node:
     done: bool = False
     partial: bool = False
     active: bool = False
+    required: bool | None = None
+    unit_id: str = ''
+    leaf_id: str = ''
+    book_id: str = ''
+    labels: tuple[str, ...] = ()
 
     @property
     def key(self) -> str:
+        if self.leaf_id:
+            return f'{self.book_id}|{self.unit_id}|{self.leaf_id}'
         return f"{self.unit_idx}|{self.section_idx}|{self.idx}|{self.title}"
 
     @property
     def path(self) -> str:
+        if self.labels:
+            return ' > '.join([self.unit_title, *self.labels])
         parts = [p for p in (self.unit_title, self.section_title, self.title) if p]
         return " > ".join(parts) or self.title
 

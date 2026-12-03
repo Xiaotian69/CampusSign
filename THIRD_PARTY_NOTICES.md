@@ -17,6 +17,15 @@
 | [colorama](https://github.com/tartley/colorama) | 0.4.6 | 日志着色 | BSD-3-Clause |
 | [fonttools](https://github.com/fonttools/fonttools) | 4.67.0 | 题目字体解析 | MIT License |
 
+U校园学习额外使用，源码运行时通过 `requirements-unipus.txt` 安装，Windows 发行包内置 Python 组件及 Playwright 驱动：
+
+| 依赖 | 本次构建版本 | 用途 | 许可证 |
+| --- | --- | --- | --- |
+| [Playwright](https://github.com/microsoft/playwright-python) | 1.65.2 | U校园浏览器自动化 | Apache License 2.0 |
+| [greenlet](https://github.com/python-greenlet/greenlet) | 3.5.6 | Playwright 同步接口 | MIT / Python Software Foundation License |
+
+Playwright 内嵌 Node.js 和其他组件的许可证、NOTICE 随发行包保存在 `licenses/playwright/`；浏览器本体使用本机 Chrome、Edge 或用户已安装的 Playwright Chromium。
+
 ## 说明
 
 - 上述版本为作者本地验证环境使用的版本，如需更新请先在本机验证签到功能。

@@ -1,0 +1,21 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>答题完整性本地夹具</title>
+<style>input {width:180px;height:24px} .option-wrap span {display:inline-block;padding:10px} [role=dialog] {position:fixed;inset:80px;background:white;border:1px solid #aaa;padding:20px} .ant-message-success{display:none}</style></head>
+<body><input class="ant-input" id="outside-search" placeholder="课程搜索">
+<div class="question-wrap"><p>Directions: Fill in every blank with the appropriate word from the bank.</p>
+<div class="option-wrap" id="bank"></div><div id="questions"></div><button id="submit">提交</button></div>
+<div class="ant-message-success">提交成功</div><div id="modal"></div>
+<script>
+window.stats={submits:0,ack:0,confirms:0};
+for(let i=1;i<=10;i++){
+ document.getElementById('bank').insertAdjacentHTML('beforeend',`<span>word${i}</span>`);
+ document.getElementById('questions').insertAdjacentHTML('beforeend',`<p>Question ${i}: This deliberately long synthetic sentence ensures the complete question context reaches the model, including last_question_marker_${i}. <input type="text" class="ant-input" id="blank${i}"></p>`);
+}
+window.showIncomplete=()=>{
+ document.getElementById('modal').innerHTML='<div role="dialog" class="ant-modal"><p>还有 10 道题没有作答，请完成后提交。</p><button onclick="window.stats.ack++;this.parentElement.remove()">我知道了</button></div>';
+};
+document.getElementById('submit').onclick=()=>{
+ window.stats.submits++;
+ if([...document.querySelectorAll('#questions input')].some(i=>!i.value)){window.showIncomplete();return;}
+ document.querySelector('.ant-message-success').style.display='block';
+};
+</script></body></html>

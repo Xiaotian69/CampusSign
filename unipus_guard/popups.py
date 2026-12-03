@@ -81,7 +81,10 @@ SCAN_JS = r"""
       // 危险确认：整段对话框文本命中危险词就不点
       const dialog = el.closest(".ant-modal, [role='dialog'], .ant-modal-confirm, .modal");
       const ctxText = dialog ? (dialog.innerText || dialog.textContent || "") : "";
-      const danger = riskyRes.some((re) => re.test(ctxText));
+      // 未答完的告知框只需关闭，“我知道了”不会提交；提交确认仍保留。
+      const incomplete = /(?:还有|尚有|仍有)\d+(?:道)?题.*(?:没有作答|未作答|未完成|未答)/.test(norm(ctxText));
+      const acknowledgement = incomplete && ["我知道了", "知道了", "关闭", "OK"].includes(text);
+      const danger = riskyRes.some((re) => re.test(ctxText)) && !acknowledgement;
       out.push({text: el.innerText ? el.innerText.trim() : text, danger, priority, tag: el.tagName.toLowerCase()});
       el.setAttribute(marker, String(out.length - 1));
     });
@@ -179,7 +182,8 @@ class PopupGuard:
                     text = item.get("text") or ""
                     signature = f"{frame.url}|{text}"
                     if item.get("danger"):
-                        self.logger.info("跳过危险确认框：%s", text)
+                        if not self._recently_clicked(signature):
+                            self.logger.info("跳过危险确认框：%s", text)
                         self._remember(signature)
                         continue
                     if self._recently_clicked(signature):
@@ -235,10 +239,12 @@ BLOCKER_JS = r"""
   // 1) 模态框里的"我知道了/确定"（比如进单元测试时的"本单元学习时间：无限制"提示）
   document.querySelectorAll(".ant-modal-wrap, .ant-modal, [role='dialog'], .modal").forEach((box) => {
     const boxText = box.innerText || "";
-    if (RISKY.some((re) => re.test(boxText))) return;
+    const incomplete = /(?:还有|尚有|仍有)\d+(?:道)?题.*(?:没有作答|未作答|未完成|未答)/.test(norm(boxText));
+    const risky = RISKY.some((re) => re.test(boxText));
     box.querySelectorAll("button, .ant-btn, [role='button']").forEach((btn) => {
       const t = norm(btn.innerText || btn.textContent);
       if (!SAFE.has(t)) return;
+      if (risky && !(incomplete && ["我知道了", "知道了", "关闭", "OK"].includes(t))) return;
       const r = btn.getBoundingClientRect();
       if (r.width < 4 || r.height < 4) return;
       try { btn.click(); actions += 1; } catch (e) {}

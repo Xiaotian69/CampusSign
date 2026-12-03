@@ -1,11 +1,6 @@
-"""挂时长：待在当前节点，不让页面上报"你走了"。
+"""当前节点的本地等待、播放器维护和官网计时连接监测。
 
-平台计时的判定条件（U校园）：页面保持可见、有交互、不是后台标签页。
-所以这里做四件事：
-1. 定时巡检弹窗（弹窗挡着页面时，计时往往也停了）；
-2. 定时守卫播放器（视频暂停 = 不涨时长）；
-3. 定时制造真实输入事件（`page.mouse.move/wheel` 是可信事件，不是 dispatchEvent）；
-4. 到点或节点被判完成才离开，并输出可读进度。
+本地停留时间不代表官网已记录时长；平台入账应从学习记录核对。
 """
 
 from __future__ import annotations
@@ -41,6 +36,8 @@ class Dweller:
         bus: Any | None = None,
         deadline: float | None = None,
         stop_event: Any | None = None,
+        timing=None,
+        node_guard=None,
     ) -> None:
         self.page = page
         self.cfg = cfg
@@ -50,6 +47,8 @@ class Dweller:
         self.bus = bus
         self.deadline = deadline
         self.stop_event = stop_event
+        self.timing = timing
+        self.node_guard = node_guard
 
     # ------------------------------------------------------------------ 主循环
     def run(
@@ -66,6 +65,7 @@ class Dweller:
         clicked_total = 0
         media = PlayerState()
         done_hits = 0
+        not_recording_since = None
 
         self.logger.info("开始挂机：本节点目标 %d 秒", int(self.cfg.seconds))
         while True:
@@ -83,16 +83,30 @@ class Dweller:
 
             if now >= next_poll:
                 next_poll = now + self.cfg.poll_seconds
+                self._check_current()
                 clicked_total += self.popups.sweep([self.page])
+                self._check_current()
+                if self.timing is not None and self.timing.required:
+                    state = self.timing.sample().get('state')
+                    if state in ('STATE_ERROR', 'UNAVAILABLE'):
+                        raise RuntimeError('U校园计时连接已中断，已停止，请重新登录后核对学习记录。')
+                    if state == 'STATE_START':
+                        not_recording_since = None
+                    elif not_recording_since is None:
+                        not_recording_since = now
+                    elif now - not_recording_since >= 15:
+                        raise RuntimeError('U校园平台计时持续未运行，已停止本地等待；请重新登录并核对学习记录。')
 
             if now >= next_player:
                 next_player = now + self.cfg.player_check_seconds
+                self._check_current()
                 media = self.player.enforce(
                     self.page, rate=self.cfg.rate, mute=self.cfg.mute, seek_end=self.cfg.seek_end
                 )
 
             if now >= next_alive:
                 next_alive = now + self.cfg.keep_alive_seconds * random.uniform(0.8, 1.25)
+                self._check_current()
                 self.activity()
 
             if done_probe is not None and self.cfg.advance_when_done and now >= next_done_check:
@@ -111,7 +125,7 @@ class Dweller:
                 next_report = now + 60
                 left = max(0, int(self.cfg.seconds - elapsed))
                 self.logger.info(
-                    "已挂 %d 秒（剩 %d 秒）｜%s｜弹窗累计 %d 次",
+                    "本地停留 %d 秒（剩 %d 秒）｜%s｜弹窗累计 %d 次；平台时长以官网记录为准",
                     int(elapsed),
                     left,
                     self.player.describe(media),
@@ -125,7 +139,11 @@ class Dweller:
                         media={"total": media.total, "playing": media.playing, "position": round(media.max_position, 1)},
                     )
 
-            time.sleep(0.5)
+            self.page.wait_for_timeout(500)
+
+    def _check_current(self) -> None:
+        if self.node_guard is not None and not self.node_guard():
+            raise RuntimeError('页面已离开当前必修内容，或官网必修标记已改变，已停止本次任务。')
 
     # ------------------------------------------------------------------ 活动
     def activity(self) -> None:

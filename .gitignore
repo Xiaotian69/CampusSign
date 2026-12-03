@@ -20,6 +20,7 @@ _local_backup/
 *.pem
 *.key
 *cookie*
+!unipus_guard/cookies.py
 *token*.json
 
 # 日志

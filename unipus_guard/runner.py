@@ -11,7 +11,8 @@ import hashlib
 import json
 import logging
 import time
-from dataclasses import asdict, dataclass, field
+from urllib.parse import urlsplit
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from .logging_setup import configure_logging
 from .navigator import Navigator, build_plan, next_section_index, next_unit_index
 from .outline import Outline, extract_outline
 from .player import PlayerGuard
+from .timing import StudyTiming
 from .popups import PopupGuard, attach_native_dialog_handler
 
 
@@ -40,6 +42,7 @@ class NodeResult:
     answered: int = 0
     submitted: bool = False
     notes: list[str] = field(default_factory=list)
+    timing_flushed: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -62,6 +65,7 @@ class Runner:
         self.results: list[NodeResult] = []
         self.launched: Launched | None = None
         self._deadline: float | None = None
+        self.timing = None
 
     # ------------------------------------------------------------------ 主流程
     def run(self) -> dict[str, Any]:
@@ -82,10 +86,13 @@ class Runner:
 
             popups = PopupGuard(self.cfg.button_texts, self.logger, self.bus)
             player = PlayerGuard(self.logger, self.bus)
-            nav = Navigator(page, self.logger)
-
             if not self._enter_course(page):
-                raise RuntimeError("没能进入课程页（登录/选书失败）")
+                raise RuntimeError("未能打开所选课程，请重新登录、刷新课程或粘贴课程链接后重试。")
+
+            page = self._course_page
+            self.timing = StudyTiming(page, self.logger, self.bus)
+            nav = Navigator(page, self.logger)
+            attach_native_dialog_handler(page, self.logger)
 
             self.bus.set_state("loading_course", url=page.url)
             outline = self._wait_outline(nav)
@@ -114,6 +121,8 @@ class Runner:
             self.logger.error("运行失败：%s", exc, exc_info=self.cfg.debug)
             self.bus.set_state("error", error=str(exc))
         finally:
+            if self.timing is not None:
+                self.timing.flush()
             if self.launched is not None:
                 try:
                     self.launched.close()
@@ -123,7 +132,10 @@ class Runner:
 
     # ------------------------------------------------------------------ 节点循环
     def _run_nodes(self, page, nav: Navigator, popups: PopupGuard, player: PlayerGuard, plan, completed: set[str]) -> None:
-        engine = AnswerEngine(page, self.cfg.answer, self.logger, self.bus)
+        if self.timing is None:
+            self.timing = StudyTiming(page, self.logger, self.bus)
+        engine = (AnswerEngine(page, self.cfg.answer, self.logger, self.bus)
+                  if not self.cfg.target.time_only and self.cfg.answer.mode != 'off' else None)
         control = ControlChannel(self.state_dir, self.logger)
         control.clear()  # 上一轮遗留的指令作废
         nodes = plan.nodes
@@ -134,8 +146,10 @@ class Runner:
         rotate_seconds = max(0.0, self.cfg.target.rotate_minutes) * 60
         visited = 0
         max_nodes = self.cfg.target.max_nodes
+        round_entered = False
+        last_studied_key = None
 
-        while 0 <= index < len(nodes):
+        while nodes:
             if max_nodes and visited >= max_nodes:
                 self.logger.info("已跑满 %d 个节点，收工", max_nodes)
                 break
@@ -145,26 +159,44 @@ class Runner:
             if self._deadline is not None and time.time() >= self._deadline:
                 self.logger.info("到达总时长预算，收工")
                 break
+            if index >= len(nodes):
+                if not self.cfg.target.time_only or not round_entered or self._deadline is None:
+                    break
+                index = 0
+                round_entered = False
+                self.logger.info('必修内容已轮转一遍，继续学习至设定总时长。')
 
             node = nodes[index]
+            if self.cfg.target.only_required and (node.required is not True or not node.leaf_id):
+                raise RuntimeError('当前任务缺少可验证的必修内容标记，已停止。')
             if node.unit_idx != current_unit:
                 current_unit = node.unit_idx
                 unit_started = time.time()
 
             self.bus.emit("node_start", index=index + 1, total=len(nodes), title=node.path)
-            if node.title == current and node.done:
+            if (not self.cfg.target.time_only and node.title == current and node.done
+                    and (not node.leaf_id or self.cfg.target.only_unfinished)):
                 self.logger.info("跳过（已完成）：%s", node.path)
                 index += 1
                 continue
-            if node.key in completed and not self.cfg.target.only_unfinished:
+            if not self.cfg.target.time_only and node.key in completed and not self.cfg.target.only_unfinished:
                 self.logger.info("跳过（断点记录里已完成）：%s", node.path)
                 index += 1
                 continue
 
-            entered = node.title == current
+            if (self.cfg.target.time_only and self.timing.required
+                    and node.key == last_studied_key):
+                # 同一课项的上一会话已正常结束，原地菜单点击不会重启官网计时。
+                self.logger.info('重新打开当前课项，等待新的官网计时会话。')
+                page.reload(wait_until='domcontentloaded', timeout=30000)
+                if not self._wait_outline(nav):
+                    if self.stop_event is not None and self.stop_event.is_set():
+                        break
+                    raise RuntimeError('重新打开课项后无法读取目录，已停止本次学习。')
+            entered = node.title == current and not node.leaf_id
             if not entered:
                 entered = nav.open(node)
-            if not entered:
+            if not entered and not self.cfg.target.only_required:
                 # 目录点不动时（节点被模板替换/在 iframe 里），退一步用页面自带的"下一节"
                 before = nav.content_signature()
                 hit = nav.click_next()
@@ -177,9 +209,21 @@ class Runner:
                 index += 1
                 continue
 
-            popups.sweep([page])
+            round_entered = True
+            node_guard = (lambda node=node: nav.is_current_required(node)) if self.cfg.target.only_required else None
+            def check_current():
+                if node_guard is not None and not node_guard():
+                    raise RuntimeError('页面已离开当前必修内容，或官网必修标记已改变，已停止本次任务。')
 
-            if self.cfg.answer.mode != "off":
+            check_current()
+            popups.sweep([page])
+            check_current()
+            if self.timing.required and not self.timing.wait_started(stop_event=self.stop_event):
+                break
+            check_current()
+
+            if engine is not None:
+                engine.node_guard = node_guard
                 solved = engine.solve()
                 self.logger.info(
                     "答题：填 %d 个、提交=%s、来源=%s%s",
@@ -188,18 +232,28 @@ class Runner:
                     solved.source or "-",
                     "；" + "；".join(solved.notes) if solved.notes else "",
                 )
+                self.bus.emit('answer_summary', **solved.as_dict())
             else:
                 solved = None
 
+            check_current()
+            dwell_cfg = self.cfg.dwell
+            if self.cfg.target.time_only:
+                dwell_cfg = replace(dwell_cfg, advance_when_done=False)
+                # 只有一个可用课项时保持同一个官网计时会话，直到本次预算结束。
+                if len(nodes) == 1 and self._deadline is not None:
+                    dwell_cfg = replace(dwell_cfg, seconds=max(0, self._deadline - time.time()))
             dweller = Dweller(
                 page,
-                self.cfg.dwell,
+                dwell_cfg,
                 popups,
                 player,
                 self.logger,
                 self.bus,
                 deadline=self._deadline,
                 stop_event=self.stop_event,
+                timing=self.timing,
+                node_guard=node_guard,
             )
             result = dweller.run(
                 done_probe=lambda: nav.node_done(node),
@@ -207,6 +261,7 @@ class Runner:
             )
             cmd = self._pending_cmd
             self._pending_cmd = ""
+            timing_flushed = self.timing.flush()
             done = nav.node_done(node)
             self.results.append(
                 NodeResult(
@@ -218,9 +273,10 @@ class Runner:
                     answered=solved.filled if solved else 0,
                     submitted=solved.submitted if solved else False,
                     notes=solved.notes if solved else [],
+                    timing_flushed=timing_flushed if self.timing.required else None,
                 )
             )
-            if result.seconds >= 5:  # 被指令打断（0 秒）的节点不算跑过
+            if result.seconds >= 5 and (not self.timing.required or timing_flushed):
                 self._save_checkpoint(node.key)
             self.bus.emit(
                 "node_done",
@@ -231,12 +287,15 @@ class Runner:
                 reason=result.reason,
             )
             self.logger.info(
-                "完成 %s：%s，挂了 %d 秒，节点%s",
+                "处理 %s：%s，本地停留 %d 秒，节点%s",
                 node.path,
                 result.reason,
                 int(result.seconds),
                 "已判定完成" if done else "未判定完成",
             )
+            if self.timing.required and not timing_flushed:
+                raise RuntimeError('未收到平台计时会话结束确认，已停止，未将该节点写入断点；请在 U校园学习记录中核对。')
+            last_studied_key = node.key
             current = nav.current_active_title()
             visited += 1
 
@@ -285,38 +344,64 @@ class Runner:
     # ------------------------------------------------------------------ 进课程
     def _enter_course(self, page) -> bool:
         target = self.cfg.target
+        self._course_page = page
         clicked_url = ""
         if target.book and target.course_page:
             self.bus.set_state("waiting_login", url=target.course_page)
-            if not goto(page, target.course_page):
-                self.logger.warning("打开「我的课程」失败，直接用 --url")
-            elif not wait_for_login(page, ("ucloud.unipus.cn", "uai.unipus.cn"), timeout=600, logger=self.logger):
+            if not goto(page, target.course_page, timeout=20000):
+                self.logger.error("打开「我的课程」失败，请检查网络后刷新课程")
+                return False
+            elif not wait_for_login(page, (urlsplit(target.course_page).hostname or "ucloud.unipus.cn",),
+                                    timeout=target.login_timeout, logger=self.logger, stop_event=self.stop_event):
                 return False
             book = CourseBook(page, self.logger)
-            courses = book.discover()
+            courses = book.wait_courses(stop_event=self.stop_event)
             if courses:
                 self.logger.info("我的课程：%s", "；".join(f"{c.index + 1}.{c.title[:24]}" for c in courses[:8]))
                 book.dump(self.state_dir)
                 picked = book.pick(target.book)
                 if picked is None:
-                    self.logger.warning("没有匹配的书：%s", target.book)
-                elif book.click(picked):
-                    page.wait_for_timeout(4000)
-                    entered = book.enter_course()
-                    self.logger.info("点开《%s》%s", picked.title[:30], f"，点了「{entered}」" if entered else "")
-                    page.wait_for_timeout(4000)
-                    if "ucontent.unipus.cn" in (page.url or ""):
-                        clicked_url = page.url
+                    self.logger.error("没有匹配的课程：%s，请刷新课程或粘贴课程链接", target.book)
+                    return False
+                existing_pages = {id(p) for p in page.context.pages if p is not page}
+                if book.click(picked):
+                    # 有的课程在新标签页打开，有的先进入详情页再点“开始学习”。
+                    deadline = time.monotonic() + 25
+                    entered_pages = set()
+                    course_host = urlsplit(target.url).hostname
+                    while time.monotonic() < deadline:
+                        if self.stop_event is not None and self.stop_event.is_set():
+                            return False
+                        pages = [p for p in page.context.pages if not p.is_closed() and id(p) not in existing_pages]
+                        for candidate in reversed(pages):
+                            host = urlsplit(candidate.url).hostname
+                            if host == 'ucontent.unipus.cn' or (
+                                    host == course_host and '/courseware/' in candidate.url):
+                                page = self._course_page = candidate
+                                clicked_url = candidate.url
+                                break
+                            if id(candidate) not in entered_pages:
+                                entered = CourseBook(candidate, self.logger).enter_course()
+                                if entered:
+                                    entered_pages.add(id(candidate))
+                        if clicked_url:
+                            break
+                        page.wait_for_timeout(500)
             else:
-                self.logger.warning("「我的课程」页没读到课程卡片，改走 --url")
+                self.logger.error("「我的课程」页没读到课程，请刷新课程或粘贴课程链接")
                 book.dump(self.state_dir)
+                return False
 
-        # 选书成功就用点进去的那个地址；否则回退到 --url
+            if not clicked_url:
+                self.logger.error("所选课程未能打开，请刷新课程或粘贴课程链接")
+                return False
+
+        # 选课后只使用这门课程；未指定书名时直接使用显式 URL。
         if clicked_url:
             self.bus.set_state("loading_course", url=clicked_url)
         else:
             self.bus.set_state("loading_course", url=target.url)
-            if not goto(page, target.url):
+            if not goto(page, target.url, timeout=20000):
                 self.logger.error("打开课页失败：%s", target.url)
                 return False
 
@@ -343,7 +428,12 @@ class Runner:
 
     # ------------------------------------------------------------------ 目录
     def _wait_outline(self, nav: Navigator, attempts: int = 10) -> Outline:
+        if self.cfg.target.only_required:
+            from .requirements import extract_required_outline
+            return extract_required_outline(nav.page,stop_event=self.stop_event,target=self.cfg.target)
         for attempt in range(attempts):
+            if self.stop_event is not None and self.stop_event.is_set():
+                return Outline()
             outline = extract_outline(nav.page)
             if outline:
                 self.logger.info(
@@ -364,11 +454,18 @@ class Runner:
 
     def _load_checkpoint(self, plan) -> set[str]:
         self._current_plan_hash = self._plan_hash(plan)
+        if self.cfg.target.time_only:
+            self.logger.info('只学时长：保留旧断点，已完成课项仍继续学习。')
+            return set()
         if self.cfg.target.start:
             # 明确指定了起点，就不要被断点记录挡住
             self.logger.info("指定了起点，忽略断点记录")
             return set()
         data = read_json(self.checkpoint_path, {}) or {}
+        if (self.timing is not None and self.timing.required
+                and data.get('timing_protocol') != 'official-sdk-stop-v1'):
+            self.logger.info('旧断点未验证平台计时，本轮重新核对这些节点，旧记录仍保留。')
+            return set()
         if data.get("plan_hash") != self._current_plan_hash:
             if data.get("completed"):
                 self.logger.info("计划变了，旧断点记录不再复用")
@@ -383,7 +480,14 @@ class Runner:
         return set(keys)
 
     def _save_checkpoint(self, key: str) -> None:
+        if self.cfg.target.time_only:
+            return
         data = read_json(self.checkpoint_path, {}) or {}
+        if self.timing is not None and self.timing.required:
+            if data.get('timing_protocol') != 'official-sdk-stop-v1':
+                data['legacy_completed'] = data.get('completed') or []
+                data['completed'] = []
+            data['timing_protocol'] = 'official-sdk-stop-v1'
         keys = set(data.get("completed") or [])
         keys.add(key)
         data.update({"plan_hash": self._current_plan_hash, "completed": sorted(keys)})

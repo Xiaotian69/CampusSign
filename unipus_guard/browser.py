@@ -12,6 +12,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .config import BrowserConfig
 
@@ -22,20 +23,6 @@ STABILITY_ARGS = [
     "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling",
     "--autoplay-policy=no-user-gesture-required",
 ]
-
-VISIBILITY_SCRIPT = r"""
-(() => {
-  try {
-    Object.defineProperty(document, "hidden", {get: () => false, configurable: true});
-    Object.defineProperty(document, "visibilityState", {get: () => "visible", configurable: true});
-    Object.defineProperty(document, "webkitHidden", {get: () => false, configurable: true});
-    document.addEventListener("visibilitychange", (e) => e.stopImmediatePropagation(), true);
-    const noop = () => 0;
-    window.requestAnimationFrame = window.requestAnimationFrame || noop;
-  } catch (e) {}
-})();
-"""
-
 
 @dataclass
 class Launched:
@@ -109,13 +96,13 @@ def launch(cfg: BrowserConfig, logger: logging.Logger | None = None) -> Launched
             f"或用 --channel chrome 指定本机 Chrome。最后一次错误：{last_error}"
         )
 
-    if cfg.keep_visible:
-        try:
-            context.add_init_script(VISIBILITY_SCRIPT)
-        except Exception:
-            pass
     context.set_default_timeout(15_000)
     page = context.pages[0] if context.pages else context.new_page()
+    if cfg.keep_visible and not cfg.headless:
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
     logger.info("浏览器已启动：profile=%s headless=%s", profile.resolve(), cfg.headless)
     return Launched(playwright, context, page)
 
@@ -133,6 +120,7 @@ def wait_for_login(
     markers: tuple[str, ...] = ("ucontent.unipus.cn",),
     timeout: float = 600.0,
     logger: logging.Logger | None = None,
+    stop_event=None,
 ) -> bool:
     """等到页面进到目标域名（说明已经登录/已进入课程）。
 
@@ -142,11 +130,17 @@ def wait_for_login(
     deadline = time.time() + timeout
     announced = False
     while time.time() < deadline:
+        if stop_event is not None and stop_event.is_set():
+            return False
         try:
+            if page.is_closed():
+                return False
             url = page.url or ""
         except Exception:
-            url = ""
-        if any(marker in url for marker in markers) and "login" not in url.lower():
+            return False
+        parsed = urlsplit(url)
+        host = (parsed.hostname or '').lower()
+        if any(host == marker or host.endswith('.' + marker) for marker in markers) and "login" not in parsed.path.lower():
             return True
         if not announced:
             logger.info("等待登录/进入课程……（在打开的浏览器里手动登录即可，最多等 %d 秒）", int(timeout))

@@ -16,10 +16,10 @@ import sys
 import zipfile
 from pathlib import Path
 from importlib.metadata import distribution
-from app_config import CONTACT_EMAIL, REPO_URL
+from app_config import APP_VERSION, CONTACT_EMAIL, REPO_URL
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '1.2.0'
+VERSION = APP_VERSION
 DIST = ROOT / 'dist'
 RELEASE = ROOT / 'release'
 
@@ -63,17 +63,23 @@ def assemble(exe):
             '首次使用阅读用户须知，添加自己的账号和地点；选择账号后点“刷新课程”选择课程（也可手动输入完整课程名），可先“仅查询”，再执行“查询并签到”。\n\n'
             '添加地点可用“搜索添加地点 → 地图选点”：在百度地图网页搜到楼、放大到最大并居中后复制网址粘贴即可，无需注册。\n\n'
             'SCUFE 内置山财地点和资料入口；Generic 初始地点为空。两个版本均支持自定义地点。\n\n'
+            'U校园学习：登录 U校园 → 选择一本课程 → 保留默认“仅学习必修内容”并设置时长开始；可取消勾选学习全部内容。在“高级设置”最上方填写 DeepSeek API Key，接口地址和模型已预填。Key 只在本次打开期间使用。题目已做完时点“只学时长”，不再答题或提交，已完成内容继续停留到本次预算结束。\n\n'
+            'U校园可使用本机 Chrome、Edge 或已安装的 Playwright Chromium；无需另装 Python。\n\n'
+            '升级时把旧版的 user.json、locations.local.json、ui.local.json、course-data/、unipus-data/ 中需要的数据复制到新版目录，保留账号、登录数据和进度。\n\n'
             '账号以明文保存在本机，登录凭据仅用于学习通请求。请勿分享包含个人配置的程序目录。\n\n'
             '签到功能支持位置签到；课程学习使用独立浏览器进程。接口或网络变化可能影响功能，结果请在学习通核对。\n\n'
             '课程引擎保留来源的非商业许可，详见 licenses/course-engine-LICENSE.txt 和 docs/COURSE_LEARNING.md。\n\n'
             '[使用教程](docs/USER_GUIDE.md) · [隐私说明](docs/PRIVACY.md) · [免责声明](docs/DISCLAIMER.md)\n\n'
             f'反馈：{REPO_URL}/issues · {CONTACT_EMAIL}\n\n'
             '反馈时请勿发送账号、密码、Cookie、Token、学号或私人配置。\n', encoding='utf-8')
-        for filename in ('LICENSE', 'THIRD_PARTY_NOTICES.md', 'CHANGELOG.md'):
+        for filename in ('LICENSE', 'THIRD_PARTY_NOTICES.md', 'CHANGELOG.md', f'RELEASE_NOTES_v{VERSION}.md'):
             shutil.copy(ROOT / filename, folder / filename)
         (folder / 'docs').mkdir()
-        for filename in ('USER_GUIDE.md', 'PRIVACY.md', 'DISCLAIMER.md', 'COURSE_LEARNING.md'):
+        for filename in ('USER_GUIDE.md', 'PRIVACY.md', 'DISCLAIMER.md', 'COURSE_LEARNING.md', 'UNIPUS.md'):
             shutil.copy(ROOT / 'docs' / filename, folder / 'docs' / filename)
+        (folder / 'screenshots').mkdir()
+        for filename in ('unipus_generic.png', 'unipus_deepseek_settings.png'):
+            shutil.copy(ROOT / 'screenshots' / filename, folder / 'screenshots' / filename)
         licenses = folder / 'licenses'
         licenses.mkdir()
         shutil.copy(ROOT / 'third_party/course_engine/LICENSE', licenses / 'course-engine-LICENSE.txt')
@@ -86,7 +92,7 @@ def assemble(exe):
                   'tqdm', 'trio', 'trio-websocket', 'urllib3', 'websocket-client',
                   'certifi', 'wsproto', 'h11', 'outcome', 'sortedcontainers', 'pysocks',
                   'httpx2', 'httpcore2', 'annotated-types', 'typing-inspection', 'cffi',
-                  'pycparser', 'truststore')
+                  'pycparser', 'truststore', 'playwright', 'greenlet', 'pyee')
         for package in runtime + extras:
             try:
                 dist = distribution(package)
