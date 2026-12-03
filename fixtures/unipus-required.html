@@ -1,0 +1,22 @@
+<!doctype html><meta charset="utf-8"><title>必修策略本地测试</title>
+<div class="pc-slider-menu"><div class="pc-slider-content-menu">
+<div data-role="unit" class="pc-slider-menu-unit"><span class="unit-label-item">Unit 1</span></div>
+<div data-role="section" class="pc-slider-menu-section"><span>Section A</span></div>
+<div data-role="micro" class="pc-slider-menu-micro"><span class="pc-menu-node-name">Language focus</span></div>
+</div></div><main id="content">Initial content</main>
+<script>
+const group=(id,name)=>({id,name,category:'group',getLeafs(){return [this]}});
+const branch=(id,name,category,children)=>({id,name,category,children});
+const tree=branch('book','Book','course',[
+ branch('u1','Unit 1','unit',[branch('s1','Section A','section',[
+  branch('language','Language focus','node',[
+   group('words','Words in use'),branch('building','Word building','node',[group('learning','Learning'),group('practice','Exercise 1')]),group('cloze','Banked cloze'),group('locked','Locked')])])]),
+ branch('u2','Unit 2','unit',[branch('s2','Section A','section',[group('other-practice','Exercise 1')])])]);
+const item=(required,pass=0,perm=1)=>({strategies:{required},state:{pass,perm}});
+window.visits=[];
+window.menu={props:{course:{rootNode:tree},currentId:'words',mode:'normal'},
+ state:{unitProgressData:[{unit_id:'u1',leafs:{words:item(false),learning:item(false),practice:item(true,1),cloze:item(true),locked:item(true,0,0)},micros:{language:{strategies:{required:true}}}},
+ {unit_id:'u2',leafs:{'other-practice':item(true)}}]},
+ handleRoute(unit,leaf,data,mode){window.visits.push(leaf.id);this.props.currentId=leaf.id;location.hash='courseware/'+unit+'/'+leaf.id;document.querySelector('#content').textContent=leaf.id;}};
+document.querySelector('.pc-slider-content-menu')['__reactFiber$fixture']={return:{stateNode:window.menu}};
+</script>

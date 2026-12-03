@@ -47,6 +47,25 @@ class UnipusUiTests(unittest.TestCase):
         self.assertTrue(self.page.start_button.instate(['disabled']))
         self.assertFalse(self.page.details.winfo_manager())
 
+    def test_required_only_is_visible_and_enabled_by_default(self):
+        self.assertIn('仅学习必修内容',' '.join(collect_texts(self.page)))
+        self.assertTrue(self.page._base_config().target.only_required)
+        self.assertIn('仅学习必修',self.page.summary.cget('text'))
+
+    def test_explicit_all_content_choice_is_persisted(self):
+        self.assertTrue(hasattr(self.page,'var_only_required'),'需要单独保存必修范围设置')
+        self.page.var_only_required.set(False)
+        self.assertTrue(self.page._save_config())
+        self.page.var_only_required.set(True)
+        self.page._load_config()
+        self.assertFalse(self.page.var_only_required.get())
+        self.assertFalse(self.page._base_config().target.only_required)
+
+    def test_old_ui_config_defaults_to_required_only(self):
+        unipus_ui.CONFIG_PATH.write_text('{"minutes": 60}',encoding='utf-8')
+        self.page._load_config()
+        self.assertTrue(self.page._base_config().target.only_required)
+
     def test_login_only_logs_in_and_discovers_courses(self):
         with patch.object(self.page.runner, 'login') as login, \
                 patch.object(self.page.runner, 'start') as start:

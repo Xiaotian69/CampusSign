@@ -158,12 +158,14 @@ class Runner:
                 break
 
             node = nodes[index]
+            if self.cfg.target.only_required and (node.required is not True or not node.leaf_id):
+                raise RuntimeError('当前任务缺少可验证的必修内容标记，已停止。')
             if node.unit_idx != current_unit:
                 current_unit = node.unit_idx
                 unit_started = time.time()
 
             self.bus.emit("node_start", index=index + 1, total=len(nodes), title=node.path)
-            if node.title == current and node.done:
+            if node.title == current and node.done and (not node.leaf_id or self.cfg.target.only_unfinished):
                 self.logger.info("跳过（已完成）：%s", node.path)
                 index += 1
                 continue
@@ -172,10 +174,10 @@ class Runner:
                 index += 1
                 continue
 
-            entered = node.title == current
+            entered = node.title == current and not node.leaf_id
             if not entered:
                 entered = nav.open(node)
-            if not entered:
+            if not entered and not self.cfg.target.only_required:
                 # 目录点不动时（节点被模板替换/在 iframe 里），退一步用页面自带的"下一节"
                 before = nav.content_signature()
                 hit = nav.click_next()
@@ -188,11 +190,20 @@ class Runner:
                 index += 1
                 continue
 
+            node_guard = (lambda node=node: nav.is_current_required(node)) if self.cfg.target.only_required else None
+            def check_current():
+                if node_guard is not None and not node_guard():
+                    raise RuntimeError('页面已离开当前必修内容，或官网必修标记已改变，已停止本次任务。')
+
+            check_current()
             popups.sweep([page])
+            check_current()
             if self.timing.required and not self.timing.wait_started(stop_event=self.stop_event):
                 break
+            check_current()
 
             if self.cfg.answer.mode != "off":
+                engine.node_guard = node_guard
                 solved = engine.solve()
                 self.logger.info(
                     "答题：填 %d 个、提交=%s、来源=%s%s",
@@ -205,6 +216,7 @@ class Runner:
             else:
                 solved = None
 
+            check_current()
             dweller = Dweller(
                 page,
                 self.cfg.dwell,
@@ -215,6 +227,7 @@ class Runner:
                 deadline=self._deadline,
                 stop_event=self.stop_event,
                 timing=self.timing,
+                node_guard=node_guard,
             )
             result = dweller.run(
                 done_probe=lambda: nav.node_done(node),
@@ -388,6 +401,9 @@ class Runner:
 
     # ------------------------------------------------------------------ 目录
     def _wait_outline(self, nav: Navigator, attempts: int = 10) -> Outline:
+        if self.cfg.target.only_required:
+            from .requirements import extract_required_outline
+            return extract_required_outline(nav.page,stop_event=self.stop_event,target=self.cfg.target)
         for attempt in range(attempts):
             if self.stop_event is not None and self.stop_event.is_set():
                 return Outline()

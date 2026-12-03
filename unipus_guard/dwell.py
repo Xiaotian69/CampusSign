@@ -37,6 +37,7 @@ class Dweller:
         deadline: float | None = None,
         stop_event: Any | None = None,
         timing=None,
+        node_guard=None,
     ) -> None:
         self.page = page
         self.cfg = cfg
@@ -47,6 +48,7 @@ class Dweller:
         self.deadline = deadline
         self.stop_event = stop_event
         self.timing = timing
+        self.node_guard = node_guard
 
     # ------------------------------------------------------------------ 主循环
     def run(
@@ -81,7 +83,9 @@ class Dweller:
 
             if now >= next_poll:
                 next_poll = now + self.cfg.poll_seconds
+                self._check_current()
                 clicked_total += self.popups.sweep([self.page])
+                self._check_current()
                 if self.timing is not None and self.timing.required:
                     state = self.timing.sample().get('state')
                     if state in ('STATE_ERROR', 'UNAVAILABLE'):
@@ -95,12 +99,14 @@ class Dweller:
 
             if now >= next_player:
                 next_player = now + self.cfg.player_check_seconds
+                self._check_current()
                 media = self.player.enforce(
                     self.page, rate=self.cfg.rate, mute=self.cfg.mute, seek_end=self.cfg.seek_end
                 )
 
             if now >= next_alive:
                 next_alive = now + self.cfg.keep_alive_seconds * random.uniform(0.8, 1.25)
+                self._check_current()
                 self.activity()
 
             if done_probe is not None and self.cfg.advance_when_done and now >= next_done_check:
@@ -134,6 +140,10 @@ class Dweller:
                     )
 
             self.page.wait_for_timeout(500)
+
+    def _check_current(self) -> None:
+        if self.node_guard is not None and not self.node_guard():
+            raise RuntimeError('页面已离开当前必修内容，或官网必修标记已改变，已停止本次任务。')
 
     # ------------------------------------------------------------------ 活动
     def activity(self) -> None:

@@ -26,6 +26,7 @@ DEFAULTS = {
     'url': '', 'units': 'all', 'minutes_per_node': 5, 'minutes_total': 120,
     'rotate_minutes': 25, 'answer_mode': 'off', 'submit': False, 'rate': 1.0, 'concurrency': 2,
     'llm_base_url': 'https://api.deepseek.com/v1', 'llm_model': 'deepseek-chat',
+    'only_required': True,
 }
 ANSWER_LABELS = {
     '不答题（只学习）': 'off', '平台答案接口': 'api',
@@ -61,6 +62,7 @@ class UnipusPage(tk.Frame):
         self.var_url = tk.StringVar()
         self.var_answer = tk.StringVar(value=next(iter(ANSWER_LABELS)))
         self.var_submit = tk.BooleanVar(value=False)
+        self.var_only_required = tk.BooleanVar(value=True)
         self.var_api_key = tk.StringVar()  # 与课程学习一致：Key 只在本次打开期间使用。
         self.var_llm_base = tk.StringVar(value=DEFAULTS['llm_base_url'])
         self.var_llm_model = tk.StringVar(value=DEFAULTS['llm_model'])
@@ -68,7 +70,7 @@ class UnipusPage(tk.Frame):
         self._build()
         self._refresh_accounts()
         for var in (self.var_minutes_node, self.var_minutes_total, self.var_answer,
-                    self.var_submit, self.var_units, self.var_rate, self.var_api_key):
+                    self.var_submit, self.var_units, self.var_rate, self.var_api_key, self.var_only_required):
             var.trace_add('write', lambda *_: self._refresh_summary())
         self._poll_id = self.app.after(200, self.poll)
 
@@ -135,6 +137,9 @@ class UnipusPage(tk.Frame):
         self.start_button.pack(side='left')
         self.stop_button = ttk.Button(row, text='停止', command=self.stop)
         self.stop_button.pack(side='left', padx=6)
+        self.required_only_check = ttk.Checkbutton(step3, text='仅学习必修内容',
+                                                   variable=self.var_only_required)
+        self.required_only_check.pack(anchor='w', pady=(7, 0))
         self.summary = tk.Label(self.run_section, bg=CARD, fg=MUTED, anchor='w', justify='left',
                                 wraplength=680, font=(FONT, 9))
         self.summary.pack(fill='x', pady=(9, 0))
@@ -264,6 +269,7 @@ class UnipusPage(tk.Frame):
         self.link_button.configure(state='disabled' if busy or not name else 'normal')
         self.course_list.configure(state='disabled' if busy else 'normal')
         self.duration.configure(state='disabled' if busy else 'normal')
+        self.required_only_check.configure(state='disabled' if busy else 'normal')
         self.start_button.configure(state='normal' if not busy and logged_in and self.selected_course() else 'disabled')
         self.stop_button.configure(state='normal' if busy and job.status != 'stopping' else 'disabled')
         self._refresh_summary()
@@ -276,19 +282,22 @@ class UnipusPage(tk.Frame):
         mode = self.var_answer.get().split('（')[0]
         submit = ' · 自动提交已开启' if self.var_submit.get() and ANSWER_LABELS.get(self.var_answer.get()) != 'off' else ''
         minutes = self.var_minutes_total.get()
+        only_required = self.var_only_required.get()
         job = self.runner.jobs.get(self.account.get())
         if job and job.kind == 'study' and self.runner.active(job.name):
             minutes = f'{job.config.dwell.minutes:g}'
             mode = next(label for label, value in ANSWER_LABELS.items() if value == job.config.answer.mode).split('（')[0]
             submit = ' · 自动提交已开启' if job.config.answer.submit else ''
+            only_required = job.config.target.only_required
         needs_key = ANSWER_LABELS.get(self.var_answer.get()) in ('llm', 'api_then_llm')
         key = self.var_api_key.get().strip() or os.environ.get('UNIPUS_LLM_KEY', '').strip()
         if job and job.kind == 'study' and self.runner.active(job.name):
             needs_key = job.config.answer.mode in ('llm', 'api_then_llm')
             key = job.config.answer.resolved_llm_key()
         hint = '\n请在“高级设置…”中填写 DeepSeek API Key。' if needs_key and not key else ''
+        scope = '仅学习必修' if only_required else '学习全部内容'
         self.summary.configure(text=(f"当前选择：{self.account.get()} · {course.get('title') or '尚未选择课程'}\n"
-                                     f"学习设置：{minutes} 分钟 · {mode}{submit}{hint}"))
+                                     f"学习设置：{minutes} 分钟 · {scope} · {mode}{submit}{hint}"))
 
     def _allow(self):
         ensure = getattr(self.app, '_ensure_disclaimer', None)
@@ -415,6 +424,7 @@ class UnipusPage(tk.Frame):
         cfg.target.rotate_minutes = number(self.var_rotate, '切换单元间隔', 25, 0, 180)
         number(self.var_concurrency, '同时运行账号数', 2, 1, 6, integer=True)
         cfg.target.units = self.var_units.get().strip() or 'all'
+        cfg.target.only_required = self.var_only_required.get()
         if validate:
             try:
                 parse_index_spec(cfg.target.units)
@@ -459,6 +469,7 @@ class UnipusPage(tk.Frame):
         self.var_answer.set(next((label for label, mode in ANSWER_LABELS.items()
                                   if mode == merged['answer_mode']), next(iter(ANSWER_LABELS))))
         self.var_submit.set(bool(merged['submit']))
+        self.var_only_required.set(bool(merged['only_required']))
         self.account.set(data.get('account', ''))
 
     def _save_config(self):
@@ -470,6 +481,7 @@ class UnipusPage(tk.Frame):
                        'url': self.var_url.get(), 'answer_mode': cfg.answer.mode,
                        'submit': cfg.answer.submit, 'account': self.account.get(),
                        'llm_base_url': cfg.answer.llm_base_url, 'llm_model': cfg.answer.llm_model}
+            payload['only_required'] = cfg.target.only_required
             atomic_write_json(CONFIG_PATH, payload)
             self.store.concurrency = payload['concurrency']
             self.store.save()

@@ -105,6 +105,7 @@ def _add_target_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--sections", default="all", help="单元内小节过滤，写法同 units")
     p.add_argument("--start", default="", help="从第几个节点开始：序号或标题子串")
     p.add_argument("--only-unfinished", action="store_true")
+    p.add_argument('--only-required', action='store_true', help='只学习官网标记必修的具体内容；无法读取标记时停止')
     p.add_argument("--max-nodes", type=int, default=0)
     p.add_argument("--no-wait-login", action="store_true", help="不等登录（已经登录过时用）")
     p.add_argument("--order", choices=("linear", "rotate"), default="linear",
@@ -155,6 +156,8 @@ def build_config(args: argparse.Namespace) -> AppConfig:
         base.target.start = args.start
     if getattr(args, "only_unfinished", False):
         base.target.only_unfinished = True
+    if getattr(args, 'only_required', False):
+        base.target.only_required = True
     if getattr(args, "max_nodes", 0):
         base.target.max_nodes = args.max_nodes
     if getattr(args, "no_wait_login", False):
