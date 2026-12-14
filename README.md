@@ -2,7 +2,7 @@
 
 # CxSign · 学习通位置签到桌面工具
 
-**选好账号、课程和地点，点一下，完成学习通（超星）进行中的位置签到，并逐个账号核对结果。**
+**在 Windows 上查课堂活动、核对地点、提交本人的位置签到，再看复查结果。**
 
 [![Release](https://img.shields.io/github/v/release/Xiaotian69/CampusSign?label=Release&color=2f6bff)](https://github.com/Xiaotian69/CampusSign/releases/latest)
 ![Windows](https://img.shields.io/badge/Windows-x64-0078D4?logo=windows&logoColor=white)
@@ -14,20 +14,32 @@
 
 </div>
 
-![CxSign 签到页：课程下拉、位置模式、多账号与执行结果](screenshots/sign_generic.png)
+## 到教室后，怎么确认自己签上了？
 
-<sub>截图使用占位账号、示例课程与示例地点，不含任何真实数据。</sub>
+CxSign 把学习通的课程、上课地点、当前签到活动和处理结果放在同一个窗口。**「仅查询」能查到活动，「查询并签到」才会尝试提交。** 看到「待提交」时还没签上。使用自己的账号，在到场且学校允许的情况下操作。
 
-CxSign 是一个 Windows 图形界面工具，核心功能是**学习通位置签到**。不需要命令行，也不需要手动查经纬度：添加账号，刷新课程，选择地点，点击「查询并签到」，结果按账号逐行列出。适用于任何学校，山西财经大学同学可以使用内置地点的 [SCUFE Edition](#高校预设--scufe-edition)。
+[![CxSign v1.2.0 通用版查询演示，结果显示待提交](screenshots/query_example.png)](screenshots/query_example.png)
+
+<sub>点图查看大图。界面来自通用版，账号、课程、地点和返回结果均为离线示例。</sub>
+
+**第一次用，从这里开始**
+
+1. 在 [Releases](https://github.com/Xiaotian69/CampusSign/releases/tag/v1.2.0) 展开 Assets，下载 [CxSign-v1.2.0-Generic.zip](https://github.com/Xiaotian69/CampusSign/releases/download/v1.2.0/CxSign-v1.2.0-Generic.zip)。通用版适合自行维护本校地点的同学。山财同学也可以选 [SCUFE 版](#高校预设--scufe-edition)。
+2. 右键「全部解压」，打开解压后的 `CxSign-v1.2.0-Generic` 文件夹，双击 `CxSign.exe`。发行包已包含运行环境，无需安装 Python。GitHub 的 Code → Download ZIP 下载的是源代码。
+3. 在「签到」添加自己的账号。选中账号，点「刷新课程」，从下拉框中选本节课。通用版第一次使用时还要在「地点」添加当前教室。
+4. 核对课程和实际所在地点，点「仅查询」。若有进行中的位置签到，确认信息无误后点一次「查询并签到」，再看最右边的「结果」。遇到「复查未确认」先打开学习通核对。
+5. [查看完整图文步骤](docs/USER_GUIDE.md) · [读懂结果栏](#结果怎么看) · [排查常见问题](#常见问题)
+
+**账号保存在什么地方？**　程序会把账号与密码以明文保存在当前程序目录的 `user.json` 中。请使用自己的电脑，避免把整个文件夹上传到公开仓库或发给他人。[本地数据说明](#本地数据与隐私边界)
 
 v1.2.0 新增可选的 **[课程学习](#课程学习可选v120-新增)**：在官方浏览器扫码登录后选择课程，自动播放和翻页处理章节任务。它与签到相互独立，答题和提交相关选项默认关闭。
 
-> **签到的使用方式**：每次签到都需要你**手动点击按钮**触发，程序只对当时「进行中」的位置签到执行一次。它**不会**在后台定时运行、无人值守监听或自动抢签到，也**不会**绕过学习通的任何验证。
+> 每次点击只处理当时进行中的位置签到。若活动要求扫码、拍照或人脸验证，请按老师要求在学习通中完成。
 
 ## 签到流程
 
 ```text
-添加账号 → 刷新课程（下拉选择） → 选择位置模式与地点 → 查询并签到 → 逐账号核对结果
+添加账号 → 刷新课程 → 选择实际地点 → 仅查询 → 查询并签到 → 核对结果
 ```
 
 | 步骤 | 你要做的 | CxSign 做的 |
@@ -60,7 +72,7 @@ v1.2.0 新增可选的 **[课程学习](#课程学习可选v120-新增)**：在�
 
 | 版本 | 适合谁 | 下载 |
 | --- | --- | --- |
-| **Generic Edition（通用版，推荐）** | 所有学校。初始地点库为空，自行添加本校地点 | [CxSign-v1.2.0-Generic.zip](https://github.com/Xiaotian69/CampusSign/releases/download/v1.2.0/CxSign-v1.2.0-Generic.zip) |
+| **Generic Edition（通用版，推荐）** | 使用学习通位置签到的学校。初始地点库为空，自行添加本校地点 | [CxSign-v1.2.0-Generic.zip](https://github.com/Xiaotian69/CampusSign/releases/download/v1.2.0/CxSign-v1.2.0-Generic.zip) |
 | SCUFE Edition（山西财经大学版） | 山西财经大学同学。额外内置山财地点与学习资料入口 | [CxSign-v1.2.0-SCUFE.zip](https://github.com/Xiaotian69/CampusSign/releases/download/v1.2.0/CxSign-v1.2.0-SCUFE.zip) |
 
 1. 下载 zip 并解压到一个独立文件夹；
@@ -121,14 +133,24 @@ v1.2.0 新增可选的 **[课程学习](#课程学习可选v120-新增)**：在�
 
 ## 结果怎么看
 
+先看最右边一列。单元格太窄时，双击该行打开「执行详情」。
+
 | 结果 | 含义 |
 | --- | --- |
+| 待提交 · 固定位置（尚未验证范围） | 仅查询找到了活动，尚未提交。先核对教室和老师要求 |
+| 可签到 · 已匹配地点 | 在地点库中找到了匹配项，仍处于查询阶段 |
 | 签到成功 | 已提交，且复查活动页确认签到成功 |
 | 已签到，跳过 | 这个活动之前已经签到过，本次不重复提交 |
 | 接口已接受，复查未确认 | 服务端返回成功但复查没有确认，请到学习通核对 |
 | 没有进行中的签到 | 该课程当前没有进行中的位置签到 |
 | 暂不支持此签到类型 | 活动不是位置签到 |
 | 未成功：… | 服务端拒绝（例如不在可签到范围内），原因会如实显示 |
+
+| 仅查询后 | 提交并复查通过后 |
+| --- | --- |
+| [![待提交示例](screenshots/query_example.png)](screenshots/query_example.png) | [![签到成功示例](screenshots/confirmed_example.png)](screenshots/confirmed_example.png) |
+
+两张图使用同一组示例数据。请以学习通里该活动的实际状态为准。
 
 ## 高校预设 / SCUFE Edition
 
@@ -247,6 +269,8 @@ CampusSign/
 ```
 
 ## 反馈与贡献
+
+如果这个工具帮你省下了核对时间，欢迎在项目右上角点一下 **Star**。遇到问题请写明版本、按钮名称和报错原文，便于复现。
 
 - 使用问题、功能建议、地点补充：[GitHub Issues](https://github.com/Xiaotian69/CampusSign/issues)
 - Email：[andyzhao722@gmail.com](mailto:andyzhao722@gmail.com)
